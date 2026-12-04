@@ -1,0 +1,34 @@
+# ads-measurement-lakehouse: instructions for Claude Code
+
+An ad measurement lakehouse on Apache Iceberg. Read the README before changing
+behaviour; every claim in it is backed by a demo check or a test.
+
+## Never break these
+
+- **Billing matches ground truth.** `adlake demo` and `tests/test_load.py` compare
+  billed impressions per campaign per event day against the generator's truth. A
+  change that makes them differ is a bug, never a test to update.
+- **Never weaken an audit to get a batch through.** The audits in `wap.py` protect
+  the billing table. If good data fails an audit, fix the data path or explain why
+  the audit is wrong, and ask Tracy before changing it.
+- **Erasure is proven on disk.** `privacy.py` reads every Parquet file and decodes
+  every manifest. Don't replace that proof with a query against the current snapshot.
+- **Expiry cutoffs are timezone-aware.** PyIceberg reads naive datetimes as UTC.
+- **Generator truth is computed before delays and duplicates.** The outage uses its
+  own random stream so it changes arrival, never which ads aired.
+
+## Commands
+
+```bash
+pip install -e ".[dev]"
+pytest -q                          # offline, about 90 seconds
+ruff check . && ruff format --check .
+adlake demo --warehouse ./warehouse   # exits non-zero if any check fails
+```
+
+## Conventions
+
+- Python 3.11+, ruff (line length 100). Tests stay offline and use small datasets.
+- When a number in the README changes, rerun the demo, update
+  `docs/demo-output.txt`, and update the README from that file.
+- Report results as they came out, and keep "Honest limits" current.

@@ -1,0 +1,56 @@
+
+1. Generate synthetic ad beacons
+  39,393 beacons from 6 campaigns over 2 days, arriving in 66 hourly micro-batches
+  CTV outage: 701 impressions held back up to 18 h, 1,969 beacons resent by client retries
+  Ground truth: 7,212 billable impressions
+
+2. Load every micro-batch through write-audit-publish
+  [PASS] A corrupted batch is rejected by the audit: campaign_id_present (5), completed_implies_not_skipped (1)
+  [PASS] main did not move while the bad batch was rejected
+  [PASS] The rejected batch left no audit branch behind
+  [PASS] Every good batch is published: 66 of 66
+
+3. Billing against ground truth
+  [PASS] Impressions per campaign per event day match ground truth exactly: 7,212 billed, 7,212 true
+  [PASS] Completions per campaign per event day match ground truth exactly
+  [PASS] No impression is counted twice despite resent beacons
+
+4. Rerun every batch: the load is idempotent
+  [PASS] Every rerun is skipped by the load ledger
+  [PASS] The billing table is unchanged after the rerun
+
+5. Event time, not ingestion time
+  An ingestion-time design would bill 255 impressions (3.5%) to the wrong day:
+    2026-11-02  aired  3,605   arrived  3,474   error -131
+    2026-11-03  aired  3,607   arrived  3,614   error +7
+    2026-11-04  aired      0   arrived    124   error +124
+  [PASS] Late beacons exist, and event-time billing still matches truth
+  [PASS] A one-day query reads only that day's files (hidden partition pruning): 4 of 8 data files
+
+6. Pacing signal
+    2026-11-02  cmp_02    509 of  300  budget used up at 14:16, then 209 more served
+    2026-11-02  cmp_03    808 of  300  budget used up at 08:13, then 508 more served
+    2026-11-02  cmp_04    371 of  300  budget used up at 19:55, then 71 more served
+    2026-11-02  cmp_05    815 of  450  budget used up at 13:01, then 365 more served
+    2026-11-03  cmp_02    543 of  300  budget used up at 12:46, then 243 more served
+    2026-11-03  cmp_03    818 of  300  budget used up at 08:25, then 518 more served
+  8 of 12 campaign-days over-delivered; 477 impressions over frequency caps
+  [PASS] Over-delivery equals impressions served after the budget-hit time
+
+7. Table maintenance on raw_beacons
+  Compaction: 83 files (avg 12 KiB) -> 3 files (avg 319 KiB)
+  [PASS] Compaction kept every row identical
+  [PASS] Compaction cut the file count
+  Expired 201 snapshots, removed 916 orphan files (12.1 MB)
+  [PASS] Billing still matches ground truth after maintenance
+
+8. Erase one viewer, and prove it
+  vwr_00000: 92 rows across both tables, and the min or max value in 9 file statistics
+  After the delete: 0 rows in the current snapshot, but 92 still reachable by time travel and 9 Parquet files and 4 manifests on disk still holding them
+  After sealing the affected days, expiring 6 snapshots and removing 34 orphan files: 0 files hold the viewer, 0 manifests and 0 live file statistics mention it
+  [PASS] A delete alone is not an erasure (old snapshots still hold the rows)
+  [PASS] After expiry and orphan removal, no Parquet file on disk holds the viewer
+  [PASS] No manifest on disk, live or old, still names the viewer
+  [PASS] No live file's column statistics still name the viewer
+
+0 failed checks. Finished in 61 s. Warehouse: /tmp/demo-wh
