@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "hypothesis>=6.100", "ruff>=0.6"]
+dev = ["pytest>=8", "hypothesis>=6.100", "ruff>=0.6", "moto[server]>=5"]
 kafka = ["confluent-kafka>=2.5"]
 
 [project.scripts]

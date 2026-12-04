@@ -71,7 +71,7 @@ def test_erasure_is_logical_first_and_physical_only_after_cleanup(loaded, wareho
     raw, fact, led, ds = loaded
     fact.refresh()
     viewer = min(fact.scan().to_arrow().column("viewer_id").to_pylist())
-    assert files_holding(warehouse, viewer) > 0
+    assert files_holding([raw, fact], viewer) > 0
     assert in_column_bounds(fact, viewer) > 0  # the hard case: a min value in metadata
 
     import duckdb
@@ -87,15 +87,15 @@ def test_erasure_is_logical_first_and_physical_only_after_cleanup(loaded, wareho
         ).fetchall()
     }
 
-    report = erase_viewer([raw, fact], warehouse, viewer)
+    report = erase_viewer([raw, fact], viewer)
 
     assert report.rows_before > 0
     assert report.rows_in_current_after_delete == 0
     assert report.rows_still_reachable_by_time_travel == report.rows_before
     assert report.manifests_holding_viewer_before_cleanup > 0
     assert report.erased
-    assert files_holding(warehouse, viewer) == 0
-    assert manifests_holding(warehouse, viewer) == 0
+    assert files_holding([raw, fact], viewer) == 0
+    assert manifests_holding([raw, fact], viewer) == 0
     # everyone else's impressions are untouched
     expected = {k: v - theirs.get(k, 0) for k, v in ds.true_impressions.items()}
     assert billing(fact) == {k: v for k, v in expected.items() if v}

@@ -15,19 +15,17 @@ the snapshots that point at it are gone.
 
 from __future__ import annotations
 
-import os
 import time
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from pathlib import Path
-from urllib.parse import urlparse
 
 import duckdb
 import pyarrow as pa
 from pyiceberg.table import Table
 
 from adlake.load import day_range
+from adlake.storage import table_store
 
 EPOCH = date(1970, 1, 1)
 
@@ -122,32 +120,32 @@ def expire_snapshots(table: Table, older_than: datetime | None = None) -> int:
     return before - len(table.snapshots())
 
 
-def _local_path(uri: str) -> Path:
-    return Path(urlparse(uri).path) if uri.startswith("file:") else Path(uri)
-
-
 def remove_orphan_files(table: Table, older_than_seconds: float = 3 * 24 * 3600) -> CleanupResult:
-    """Delete files under the table's folder that no remaining snapshot references:
-    Parquet data files, and the Avro manifests and manifest lists that described
-    expired snapshots. Old manifests matter for privacy: they store each data file's
-    min and max column values, which can include a viewer id.
+    """Delete files under the table's location that no remaining snapshot references:
+    Parquet data and delete files, and the Avro manifests and manifest lists that
+    described expired snapshots. Old manifests matter for privacy: they store each
+    data file's min and max column values, which can include a viewer id.
 
-    The age guard protects files a concurrent writer has written but not yet
-    committed. The default is three days; the demo passes 0 because it is the only
-    writer."""
+    Works on local disk and S3 alike. The age guard protects files a concurrent writer
+    has written but not yet committed. The default is three days; the demo passes 0
+    because it is the only writer."""
     table.refresh()
-    root = _local_path(table.location())
-    keep = {_local_path(p) for p in table.inspect.all_files().column("file_path").to_pylist()}
-    keep |= {_local_path(p) for p in table.inspect.all_manifests().column("path").to_pylist()}
-    keep |= {_local_path(s.manifest_list) for s in table.snapshots()}
+    store = table_store(table)
+    keep = {store.path(p) for p in table.inspect.all_files().column("file_path").to_pylist()}
+    keep |= {store.path(p) for p in table.inspect.all_manifests().column("path").to_pylist()}
+    keep |= {store.path(s.manifest_list) for s in table.snapshots()}
     cutoff = time.time() - older_than_seconds
     removed = removed_bytes = 0
-    candidates = list((root / "data").rglob("*.parquet")) + list((root / "metadata").glob("*.avro"))
-    for path in candidates:
-        if path in keep or path.stat().st_mtime > cutoff:
+    location = table.location().rstrip("/")
+    candidates = store.files(f"{location}/data", ".parquet") + store.files(
+        f"{location}/metadata", ".avro", recursive=False
+    )
+    for f in candidates:
+        too_new = f.mtime is not None and f.mtime > cutoff
+        if f.path in keep or too_new or (f.mtime is None and older_than_seconds > 0):
             continue
-        removed_bytes += path.stat().st_size
-        os.remove(path)
+        removed_bytes += f.size
+        store.delete(f.path)
         removed += 1
     return CleanupResult(0, removed, removed_bytes)
 
