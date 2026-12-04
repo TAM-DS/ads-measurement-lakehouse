@@ -267,9 +267,27 @@ def main(argv: list[str] | None = None) -> int:
         default=True,
         help="hold back 10%% of impressions up to 18 h and resend 5%% of beacons (default: on)",
     )
+    s = sub.add_parser("stream-demo", help="Kafka to Iceberg with watermarks and a crash")
+    s.add_argument("--warehouse", default="./warehouse-stream")
+    s.add_argument("--seed", type=int, default=7)
+    s.add_argument("--days", type=int, default=2)
+    s.add_argument("--requests", type=int, default=4000, help="ad requests per day")
+    s.add_argument("--partitions", type=int, default=3)
+    s.add_argument(
+        "--crash-at",
+        type=int,
+        default=20,
+        help="crash after publishing this batch's data, before billing and offsets",
+    )
+    s.add_argument("--bootstrap", help="Kafka bootstrap servers; omit for an in-memory log")
+    s.add_argument("--registry", help="schema registry URL; omit for an in-memory registry")
     args = parser.parse_args(argv)
     if args.command == "demo":
         return demo(args)
+    if args.command == "stream-demo":
+        from adlake.streamdemo import stream_demo
+
+        return stream_demo(args)
     return 2
 
 

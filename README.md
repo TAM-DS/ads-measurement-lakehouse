@@ -1,15 +1,16 @@
 # ads-measurement-lakehouse
 
-**Ad impression billing you can audit, on Apache Iceberg.** Late connected-TV beacons are billed to the day the ad aired. Bad batches never reach the billing table. Small files get compacted. A viewer's erasure is proven on disk, not just in a query.
+**Ad impression billing you can audit, from Kafka to Apache Iceberg.** Late connected-TV beacons are billed to the day the ad aired. Bad batches never reach the billing table. A consumer crash changes nothing. Invoices close on the watermark and late data becomes adjustments. A viewer's erasure is proven on disk, and it doesn't change an invoice.
 
 ```bash
 pip install git+https://github.com/TAM-DS/ads-measurement-lakehouse
-adlake demo
+adlake demo          # Phase 1: the lakehouse, batch by batch
+adlake stream-demo   # Phase 2: streaming from a log, with a crash in the middle
 ```
 
-It needs Python 3.11 or later. No Java, no cloud account and no API key. The demo takes about a minute and reports a pass or fail on every claim on this page. The output of a full run is in [`docs/demo-output.txt`](docs/demo-output.txt).
+It needs Python 3.11 or later. No Java, no cloud account and no API key: the stream demo uses an in-memory log unless you pass `--bootstrap` and `--registry`. Each demo takes about a minute and reports a pass or fail on every claim on this page. Full runs are in [`docs/demo-output.txt`](docs/demo-output.txt) and [`docs/stream-demo-output.txt`](docs/stream-demo-output.txt). CI runs the stream against a real Kafka broker and schema registry (Redpanda).
 
-## What one run shows
+## Phase 1: what one run shows
 
 The generator simulates two days of ad traffic, 39,393 beacons from 6 campaigns arriving in 66 hourly micro-batches, then adds a connected-TV outage: 701 impressions held back for up to 18 hours and 1,969 beacons resent by client retries. It also records the true answer before any of that happens. The pipeline never sees the true answer, but the demo checks against it.
 
@@ -24,7 +25,7 @@ The generator simulates two days of ad traffic, 39,393 beacons from 6 campaigns 
 | Small files are compacted without changing data | 83 files (avg 12 KiB) became 3 files (avg 319 KiB), rows fingerprinted identical | Demo step 7 |
 | An erased viewer is gone from disk, metadata included | 92 rows, 9 data files and 4 manifests before; 0 after | Demo step 8 |
 
-19 checks in the demo, 19 tests in `pytest`. CI runs both on every push.
+19 checks in this demo. Across both phases, 34 offline tests plus 2 against real Kafka; CI runs all of them, and both demos, on every push.
 
 ## The problem
 
@@ -62,6 +63,10 @@ flowchart LR
 | [`maintenance.py`](src/adlake/maintenance.py) | Compaction, snapshot expiry, orphan cleanup |
 | [`privacy.py`](src/adlake/privacy.py) | Viewer erasure and the on-disk proof |
 | [`eventtime.py`](src/adlake/eventtime.py), [`pacing.py`](src/adlake/pacing.py) | Ingestion-time comparison, pacing signal |
+| [`contracts.py`](src/adlake/contracts.py), [`registry.py`](src/adlake/registry.py) | Phase 2: the Avro contract, wire format and schema-registry clients |
+| [`source.py`](src/adlake/source.py) | Phase 2: Kafka and in-memory logs behind one interface, and the producer |
+| [`stream.py`](src/adlake/stream.py) | Phase 2: triggers, watermark, offsets in the sink, pacing alerts |
+| [`billing.py`](src/adlake/billing.py) | Phase 2: closed days, adjustments, erasure log |
 
 ## Four design decisions
 
@@ -113,6 +118,57 @@ Expiring snapshots also ends time travel and rollback to before the erasure, for
 - Each batch **rebuilds whole event days** from all beacons seen so far, so a replay produces the same rows whatever happened before it.
 - **Commit order is chosen for crashes.** Fact table first, then raw beacons, then the ledger. Iceberg has no multi-table transactions, so this order is what makes every crash point safe to rerun; `test_a_crash_before_the_ledger_row_is_safe_to_rerun` covers the hardest one.
 
+## Phase 2: streaming from Kafka
+
+```mermaid
+flowchart LR
+    P[Producer<br/>Avro, registered schema] --> K[(Kafka topic<br/>3 partitions, keyed by ad request)]
+    K --> C[Consumer<br/>seeks to offsets stored in Iceberg]
+    C --> T[Deterministic micro-batch<br/>fixed processing-time grid]
+    T --> WM[Event-time watermark<br/>slowest partition minus 2 h]
+    T --> L[Phase 1 load:<br/>dedupe, rebuild days, WAP]
+    L --> BL[Billing: close days on the watermark,<br/>late data booked as adjustments]
+    L --> PA[Pacing alerts]
+    BL --> O[Store offsets and watermark<br/>after the data]
+    PA --> O
+    O -. restart .-> C
+```
+
+### What one run shows
+
+The same two days of traffic, with the same outage, published to a three-partition log as 41,362 messages under a registered Avro contract. The consumer is killed after publishing batch 20's data, before billing and before its offsets are saved, and a new consumer picks up from the offsets stored in Iceberg.
+
+| Claim | Result | Check |
+| --- | --- | --- |
+| The contract is enforced at the producer | A beacon with an unknown event type is refused before it's sent | Stream demo step 1, `test_contracts.py` |
+| The schema registry refuses breaking changes | A new optional field is accepted; a new required field is rejected | `test_registry_enforces_backward_compatibility`, against Redpanda in CI |
+| A crash mid-batch changes nothing | Every beacon landed once (39,393 of 41,362 sent), every impression once (7,212) | Stream demo steps 2 and 3, crash tests after both the load and billing steps |
+| Batches don't depend on how polls split | Poll size 37 and 5,000 produce identical batches | `test_batches_do_not_depend_on_poll_size` |
+| Days close on the watermark, and late data doesn't edit them | 1 day closed mid-stream; 98 impressions arrived after it closed and became 53 adjustment lines | Stream demo step 4 |
+| Invoices match what aired | Closed days plus adjustments: 7,212 invoiced, 7,212 true | Stream demo step 4 |
+| Pacing alerts fire once per campaign-day over budget | 8 of 8. Median detection lag 84 minutes after the true budget hit, worst 124 | Stream demo step 5 |
+| Erasure doesn't change an invoice | 14 impressions erased from the fact table; every invoice unchanged; the erasure log holds counts, no viewer id | Stream demo step 6 |
+
+### Design decisions
+
+**A contract, checked at both ends.** Beacons are Avro, registered in a schema registry with BACKWARD compatibility, in the Confluent wire format (magic byte, schema id, payload). A beacon that breaks the schema fails at the producer. A consumer refuses a message it can't attribute to a schema.
+
+**Every beacon of an ad on one partition.** Messages are keyed by ad request id, so a device's beacons for one ad stay in order on one partition.
+
+**Deterministic micro-batches.** A trigger fires on a fixed hourly grid of processing time. A batch holds, from every partition, the beacons received before the trigger, and it only fires once every partition has data past the trigger or has nothing left to give. The same offsets always make the same batch, whatever the poll size or restart point, so the batch id doubles as the idempotency key.
+
+**A watermark that one quiet partition can't freeze.** Each partition's watermark is the latest event time it has seen, minus 2 hours of allowed lateness. The stream's watermark is the slowest partition's. A partition with no data for 2 hours of processing time stops holding it back. The watermark is saved with the offsets, so it never moves backwards, even across a restart.
+
+**Late data is processed, never dropped.** A beacon behind the watermark still reaches the lakehouse, because billing must match what aired. The watermark decides when a day's invoice closes, not whether data counts.
+
+**Offsets live in the sink, after the data.** Offsets are never committed to Kafka. After each batch, the next offset of every partition is written to an Iceberg table, after the data, billing and alerts. On start, the consumer seeks there. A crash anywhere replays at most one batch, and every step is idempotent: the load ledger skips a batch already loaded, billing compares against what's already booked, and alerts fire once per campaign-day.
+
+**Invoices are immutable.** When the watermark passes the end of a day, that day's billing is written once to `billing_daily`. Impressions arriving afterwards are booked to `billing_adjustments`, with the batch that carried them. A day's invoice is its closed row plus its adjustments.
+
+**Erasure doesn't un-bill.** An ad that aired was delivered. Before a viewer's rows are erased, the counts being removed go to `erasure_log`, keyed by an opaque request id, never the viewer id. Billing reads fact counts plus erased counts, so the fact table changes and the invoice doesn't. This closes the limit Phase 1 listed.
+
+**Pacing is measured honestly.** The alert records when the budget was really hit (event time) and when the stream noticed (processing time). The 84-minute median lag comes from the hourly trigger plus beacons delayed on the device. A shorter trigger cuts the first part; nothing a consumer does fixes the second, which is why the signal reports both times.
+
 ## Engineering trade-offs
 
 | Decision | Why | What it costs |
@@ -125,27 +181,33 @@ Expiring snapshots also ends time travel and rollback to before the erasure, for
 | Timezone-aware expiry cutoff | Found in testing: PyIceberg reads a naive datetime as UTC, so "now" in Central time expired nothing. Expiry now refuses naive datetimes | None |
 | Seal step after an erasure | Removes the delete commit's record of erased files | Rewrites the affected days. Spark's `rewrite_manifests` does it without rewriting data |
 | Pacing is a signal, not a control | This project computes when each budget ran out and how much was served after | It doesn't run an ad server. A real-time pacing service would act on the signal |
+| A Python consumer, not Flink or Spark Structured Streaming | Watermarks, triggers and exactly-once are written out where a reviewer can read them, and it runs without a JVM | One process, no parallel operators, no managed state backend. Phase 3 ports the stream to an engine |
+| Offsets in Iceberg, not committed to Kafka | Data and position are written by the same writer in a fixed order, so they can't disagree | Consumer-lag tools that read committed offsets see none |
+| Hourly triggers | Each trigger is one Iceberg publish; hourly keeps the demo fast | Up to an hour of detection lag on pacing. A real pacing path would run on a faster trigger or a separate low-latency counter |
+| Stream dedupe forgets ids a day behind the watermark | Bounds memory | The sink still dedupes by beacon id, so this only reduces work. It isn't what makes the result correct |
+| Watermark bug found in testing | The "before" watermark was recomputed at the new trigger time, where every partition looked idle, so late beacons were never counted. It now carries forward from the previous batch | None |
 
 ## Honest limits
 
 - **Synthetic data.** The generator models beacon behavior. It isn't production traffic.
-- **Batch, not streaming.** Micro-batches stand in for a stream. Kafka and a streaming engine are Phase 2.
-- **One process, local storage.** A SQLite catalog on local disk. Phase 2 moves to a REST catalog and object storage.
-- **Billing after an erasure.** Erasing a viewer removes their impressions from the fact table, so billing recomputed afterwards drops too. A production system would bill from a finalized daily ledger of aggregates, which hold no viewer ids. That ledger is on the roadmap.
+- **One consumer process.** The stream reads every partition in one process. Scaling out means a consumer per partition group, each with its own offsets, and a watermark combined across them.
+- **Local storage.** A SQLite catalog on local disk. Phase 3 moves to a REST catalog and object storage.
+- **Kafka runs in CI, not in the offline demo.** Offline, an in-memory log stands in for the topic behind the same interface; the registry's compatibility rules are only checked against the real registry.
 - **Netflix patterns, as described publicly.** Write-audit-publish was popularized by a Netflix talk in 2017, and Iceberg itself began at Netflix. Nothing here describes Netflix's internal systems.
 
 ## Roadmap
 
-- **Phase 2:** Kafka ingestion with schema contracts, streaming with event-time watermarks and deduplication, a REST catalog on object storage, Spark for merge-on-read deletes and `rewrite_data_files`, a finalized billing ledger.
-- **Phase 3:** a Flink version of the stream join, with a trade-off write-up against Spark Structured Streaming, and a pacing dashboard.
+- **Phase 2 (done):** Kafka ingestion with a registered Avro contract, event-time watermarks, exactly-once into Iceberg, a finalized billing ledger with adjustments, streaming pacing alerts.
+- **Phase 3:** a REST catalog on object storage, Spark for merge-on-read deletes and `rewrite_data_files`, the stream ported to Flink with a trade-off write-up against Spark Structured Streaming, and a pacing dashboard.
 
 ## Development
 
 ```bash
 pip install -e ".[dev]"
-pytest -q          # 19 tests, about 90 seconds
+pytest -q          # 34 offline tests, about 5 minutes; 2 more run against Kafka in CI
 ruff check . && ruff format --check .
 adlake demo --warehouse ./warehouse
+adlake stream-demo --bootstrap localhost:19092 --registry http://localhost:18081   # real Kafka
 ```
 
 ## Licence

@@ -14,6 +14,10 @@ behaviour; every claim in it is backed by a demo check or a test.
 - **Erasure is proven on disk.** `privacy.py` reads every Parquet file and decodes
   every manifest. Don't replace that proof with a query against the current snapshot.
 - **Expiry cutoffs are timezone-aware.** PyIceberg reads naive datetimes as UTC.
+- **Invoices are immutable.** A closed day in `billing_daily` is never updated; late
+  data is booked to `billing_adjustments`. Erasure never un-bills.
+- **Offsets are written last.** In the stream, data, billing and alerts come first,
+  offsets and watermark after. Every step must stay idempotent so a replay is safe.
 - **Generator truth is computed before delays and duplicates.** The outage uses its
   own random stream so it changes arrival, never which ads aired.
 
@@ -21,9 +25,10 @@ behaviour; every claim in it is backed by a demo check or a test.
 
 ```bash
 pip install -e ".[dev]"
-pytest -q                          # offline, about 90 seconds
+pytest -q                          # offline, about 5 minutes
 ruff check . && ruff format --check .
 adlake demo --warehouse ./warehouse   # exits non-zero if any check fails
+adlake stream-demo                     # in-memory log; add --bootstrap/--registry for Kafka
 ```
 
 ## Conventions
