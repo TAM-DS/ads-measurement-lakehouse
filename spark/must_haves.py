@@ -264,18 +264,41 @@ def main() -> int:
     )
 
     heading(4, "Compaction with rewrite_data_files")
-    stream_raw = f"{CAT}.{args.stream_namespace}.raw_beacons"
-    files_before = file_counts(spark, stream_raw)[0]
-    fingerprint = f"select count(*) c, sum(hash(*)) h from {stream_raw}"
+    # The stream demo's erasure already rewrote its days, so build the small-file
+    # problem the way a stream does: one append per hour of arrivals.
+    source = f"{CAT}.{args.stream_namespace}.raw_beacons"
+    hourly = f"{CAT}.{args.stream_namespace}.raw_beacons_hourly"
+    spark.sql(f"drop table if exists {hourly}")
+    spark.sql(
+        f"create table {hourly} using iceberg partitioned by (days(event_ts)) "
+        f"as select * from {source} where false"
+    )
+    hours = [
+        r["h"]
+        for r in spark.sql(
+            f"select distinct date_trunc('hour', received_ts) as h from {source} "
+            "order by h limit 24"
+        ).collect()
+    ]
+    for h in hours:
+        spark.sql(
+            f"insert into {hourly} select * from {source} "
+            f"where date_trunc('hour', received_ts) = timestamp '{h}'"
+        )
+    files_before = file_counts(spark, hourly)[0]
+    fingerprint = f"select count(*) c, sum(hash(*)) h from {hourly}"
     before = spark.sql(fingerprint).first()
     spark.sql(
         f"call {CAT}.system.rewrite_data_files(table => "
-        f"'{args.stream_namespace}.raw_beacons', strategy => 'binpack', "
+        f"'{args.stream_namespace}.raw_beacons_hourly', strategy => 'binpack', "
         "options => map('min-input-files', '2'))"
     )
-    files_after_compaction = file_counts(spark, stream_raw)[0]
+    files_after_compaction = file_counts(spark, hourly)[0]
     after_fp = spark.sql(fingerprint).first()
-    print(f"  The stream's raw_beacons: {files_before} data files -> {files_after_compaction}")
+    print(
+        f"  {len(hours)} hourly appends of the stream's beacons ({before['c']:,} rows): "
+        f"{files_before} data files -> {files_after_compaction}"
+    )
     checks.check("Compaction cut the file count", files_after_compaction < files_before)
     checks.check(
         "Compaction kept every row identical",
