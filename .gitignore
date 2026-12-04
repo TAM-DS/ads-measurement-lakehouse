@@ -5,3 +5,5 @@ __pycache__/
 .hypothesis/
 .ruff_cache/
 .venv/
+build/
+dist/
