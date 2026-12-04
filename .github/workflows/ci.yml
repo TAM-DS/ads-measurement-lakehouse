@@ -81,7 +81,7 @@ jobs:
       - run: pip install -e ".[dev]" "pyspark==3.5.3"
       - name: Start an S3-compatible store and the Iceberg REST catalog
         run: |
-          # moto's S3 server stands in for S3 or MinIO (MinIO no longer publishes images)
+          # moto's S3 server stands in for S3 or MinIO (the minio/minio image could not be pulled)
           nohup moto_server -H 0.0.0.0 -p 9000 > moto.log 2>&1 &
           for i in $(seq 1 30); do curl -sf http://localhost:9000/ >/dev/null && break; sleep 1; done
           python -c "from pyarrow import fs; fs.S3FileSystem(access_key='admin', secret_key='password', region='us-east-1', endpoint_override='localhost:9000', scheme='http', allow_bucket_creation=True).create_dir('warehouse')"

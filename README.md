@@ -1,6 +1,6 @@
 # ads-measurement-lakehouse
 
-**Ad impression billing you can audit, from Kafka to Apache Iceberg.** Late connected-TV beacons are billed to the day the ad aired. Bad batches never reach the billing table. A consumer crash changes nothing. Invoices close on the watermark and late data becomes adjustments. A viewer's erasure is proven on disk, and it doesn't change an invoice.
+**Ad impression billing you can audit, from Kafka to Apache Iceberg on object storage, readable by Spark.** Late connected-TV beacons are billed to the day the ad aired. Bad batches never reach the billing table. A consumer crash changes nothing. Invoices close on the watermark and late data becomes adjustments. A viewer's erasure is proven on disk, and it doesn't change an invoice.
 
 ```bash
 pip install git+https://github.com/TAM-DS/ads-measurement-lakehouse
@@ -8,7 +8,9 @@ adlake demo          # Phase 1: the lakehouse, batch by batch
 adlake stream-demo   # Phase 2: streaming from a log, with a crash in the middle
 ```
 
-It needs Python 3.11 or later. No Java, no cloud account and no API key: the stream demo uses an in-memory log unless you pass `--bootstrap` and `--registry`. Each demo takes about a minute and reports a pass or fail on every claim on this page. Full runs are in [`docs/demo-output.txt`](docs/demo-output.txt) and [`docs/stream-demo-output.txt`](docs/stream-demo-output.txt). CI runs the stream against a real Kafka broker and schema registry (Redpanda).
+It needs Python 3.11 or later. No Java, no cloud account and no API key: the stream demo uses an in-memory log unless you pass `--bootstrap` and `--registry`. Each demo takes about a minute and reports a pass or fail on every claim on this page. Full runs are in [`docs/demo-output.txt`](docs/demo-output.txt) and [`docs/stream-demo-output.txt`](docs/stream-demo-output.txt).
+
+CI goes further than your laptop needs to. It runs the stream against a real Kafka broker and schema registry (Redpanda), runs both demos against an Iceberg REST catalog with the warehouse in S3-compatible object storage, and then runs Spark on the same tables ([`docs/spark-output.txt`](docs/spark-output.txt)).
 
 ## Phase 1: what one run shows
 
@@ -25,7 +27,7 @@ The generator simulates two days of ad traffic, 39,393 beacons from 6 campaigns 
 | Small files are compacted without changing data | 83 files (avg 12 KiB) became 3 files (avg 319 KiB), rows fingerprinted identical | Demo step 7 |
 | An erased viewer is gone from disk, metadata included | 92 rows, 9 data files and 4 manifests before; 0 after | Demo step 8 |
 
-19 checks in this demo. Across both phases, 34 offline tests plus 2 against real Kafka; CI runs all of them, and both demos, on every push.
+19 checks in this demo. Across all three phases: 35 offline tests, 2 against real Kafka, both demos on local disk and on a REST catalog with S3, and 11 Spark checks. CI runs all of it on every push.
 
 ## The problem
 
@@ -67,6 +69,8 @@ flowchart LR
 | [`source.py`](src/adlake/source.py) | Phase 2: Kafka and in-memory logs behind one interface, and the producer |
 | [`stream.py`](src/adlake/stream.py) | Phase 2: triggers, watermark, offsets in the sink, pacing alerts |
 | [`billing.py`](src/adlake/billing.py) | Phase 2: closed days, adjustments, erasure log |
+| [`storage.py`](src/adlake/storage.py) | Phase 3: one view of local disk and S3, for maintenance and the erasure proof |
+| [`spark/must_haves.py`](spark/must_haves.py) | Phase 3: the four must-haves natively in Spark, on the same tables |
 
 ## Four design decisions
 
@@ -169,11 +173,48 @@ The same two days of traffic, with the same outage, published to a three-partiti
 
 **Pacing is measured honestly.** The alert records when the budget was really hit (event time) and when the stream noticed (processing time). The 84-minute median lag comes from the hourly trigger plus beacons delayed on the device. A shorter trigger cuts the first part; nothing a consumer does fixes the second, which is why the signal reports both times.
 
+## Phase 3: object storage, a REST catalog, and Spark on the same tables
+
+Phases 1 and 2 ran on a local disk. Phase 3 moves the warehouse to S3-compatible object storage behind an [Iceberg REST catalog](https://iceberg.apache.org/), the setup production lakehouses use, and brings in Spark, the most widely used engine for Iceberg tables. Nothing is copied between engines: PyIceberg writes the tables, Spark reads and maintains the same files through the same catalog.
+
+```mermaid
+flowchart LR
+    PY[PyIceberg + DuckDB<br/>batch and stream demos] --> RC[Iceberg REST catalog]
+    SP[Spark 3.5 + Iceberg 1.6<br/>procedures, WAP, MoR] --> RC
+    RC --> S3[(S3-compatible object storage<br/>one copy of every table)]
+    PROOF[On-disk erasure proof<br/>lists and reads objects] --> S3
+```
+
+### What one run shows
+
+In CI, both demos run against the REST catalog and object storage, and pass every check: 19 for the batch demo and 12 for the stream demo, including the crash and restart. Then Spark runs [`spark/must_haves.py`](spark/must_haves.py) on those same tables:
+
+| Claim | Result |
+| --- | --- |
+| Two engines, one copy | Spark and PyIceberg read identical billing per campaign per day from the same files: 7,198 impressions |
+| Merge-on-read DELETE hides rows but doesn't remove them | Erasing a viewer wrote 9 delete files and rewrote 0 data files. Queries return nothing, yet 9 data files on disk still hold the viewer's rows, and time travel still finds them |
+| Spark procedures make the erasure physical | After `rewrite_data_files`, `rewrite_position_delete_files`, `rewrite_manifests` and `expire_snapshots`: 0 data files, 0 manifests and 0 file statistics hold the viewer, and time travel to before the erasure fails |
+| Billing survives the erasure in both engines | Spark and PyIceberg still agree afterwards |
+| Write-audit-publish with `spark.wap.branch` | A write with 5 rows missing a campaign was caught on its branch and never reached `main`; a clean write was fast-forwarded onto `main` |
+| Compaction with `rewrite_data_files` | 24 hourly appends (18,987 rows) went from 24 data files to 1, rows fingerprinted identical |
+
+All 11 Spark checks pass; the run takes about 40 seconds.
+
+### Design decisions
+
+**Storage is behind one interface, including for the proof.** Maintenance and the erasure proof work below Iceberg: they list, read and delete the actual files. [`storage.py`](src/adlake/storage.py) gives them the same calls for local disk and S3, built from each table's own FileIO settings, so the proof reads exactly the storage the catalog writes to. The proof now scans each table's own location rather than a folder on disk.
+
+**Copy-on-write and merge-on-read, both shown.** PyIceberg can only write copy-on-write deletes, which rewrite every file that held the viewer. Spark writes merge-on-read deletes: small delete files, no data rewritten, so a delete is cheap. The cost appears later. The rows stay in the data files, which is exactly what the on-disk proof catches. They're only gone after compaction applies the deletes and snapshot expiry drops the old files. Phase 3 shows both paths reaching the same proven result.
+
+**`rewrite_manifests` replaces the seal step.** On PyIceberg, erasure needed a "seal" (one more rewrite of the affected days) to get rid of manifest entries that still held the viewer's min and max values. On Spark, `rewrite_manifests` does the same job without rewriting any data.
+
+**Configuration, not code, picks the backend.** `ADLAKE_REST_URI`, `ADLAKE_S3_ENDPOINT` and the standard AWS variables switch every command to the REST catalog and object storage. `ADLAKE_NAMESPACE` keeps runs apart, and each demo drops and purges its own tables first, so it can rerun into the same bucket.
+
 ## Engineering trade-offs
 
 | Decision | Why | What it costs |
 | --- | --- | --- |
-| PyIceberg and DuckDB for Phase 1, not Spark | Anyone can run it with `pip install`: no JVM, no cluster | No merge-on-read deletes, no built-in `rewrite_data_files`, one writer. Phase 2 adds Spark |
+| PyIceberg and DuckDB for the pipeline, not Spark | Anyone can run it with `pip install`: no JVM, no cluster | No merge-on-read deletes, no built-in `rewrite_data_files`, one writer. Phase 3 adds Spark on the same tables for those |
 | Copy-on-write deletes | The only delete mode PyIceberg writes today; also simpler to prove erased | Rewrites whole files per erasure. Merge-on-read writes small delete files instead, but the rows stay in the data files until compaction |
 | Rebuild whole event days, not row-level merge | Replays and late data give identical results by construction | Rewrites a day per batch. At real scale you'd rebuild per partition or use merge-on-read upserts |
 | `bucket(8, campaign_id)`, not identity | Partition count stays bounded as campaigns grow | One campaign shares files with others in its bucket |
@@ -181,34 +222,43 @@ The same two days of traffic, with the same outage, published to a three-partiti
 | Timezone-aware expiry cutoff | Found in testing: PyIceberg reads a naive datetime as UTC, so "now" in Central time expired nothing. Expiry now refuses naive datetimes | None |
 | Seal step after an erasure | Removes the delete commit's record of erased files | Rewrites the affected days. Spark's `rewrite_manifests` does it without rewriting data |
 | Pacing is a signal, not a control | This project computes when each budget ran out and how much was served after | It doesn't run an ad server. A real-time pacing service would act on the signal |
-| A Python consumer, not Flink or Spark Structured Streaming | Watermarks, triggers and exactly-once are written out where a reviewer can read them, and it runs without a JVM | One process, no parallel operators, no managed state backend. Phase 3 ports the stream to an engine |
+| A Python consumer, not Flink or Spark Structured Streaming | Watermarks, triggers and exactly-once are written out where a reviewer can read them, and it runs without a JVM | One process, no parallel operators, no managed state backend. Porting the stream to an engine is on the roadmap |
 | Offsets in Iceberg, not committed to Kafka | Data and position are written by the same writer in a fixed order, so they can't disagree | Consumer-lag tools that read committed offsets see none |
 | Hourly triggers | Each trigger is one Iceberg publish; hourly keeps the demo fast | Up to an hour of detection lag on pacing. A real pacing path would run on a faster trigger or a separate low-latency counter |
 | Stream dedupe forgets ids a day behind the watermark | Bounds memory | The sink still dedupes by beacon id, so this only reduces work. It isn't what makes the result correct |
+| An S3 emulator in CI, not MinIO | The `minio/minio` image could not be pulled in CI ("repository does not exist"); moto's S3 server installs from PyPI and speaks the same S3 API to the REST catalog, Spark and PyIceberg | It's an emulator. Behavior under real S3 latency, consistency limits and throttling isn't tested |
+| Spark 3.5 with Iceberg 1.6.1 | A well-established pairing with every procedure used here | Pinned versions; newer Iceberg adds features such as deletion vectors that this doesn't use |
+| Our orphan cleanup after Spark's maintenance | Spark's `expire_snapshots` already deletes the files it unreferences, so cleanup finds nothing left. It stays as a check | One more listing of the table's files |
 | Watermark bug found in testing | The "before" watermark was recomputed at the new trigger time, where every partition looked idle, so late beacons were never counted. It now carries forward from the previous batch | None |
 
 ## Honest limits
 
 - **Synthetic data.** The generator models beacon behavior. It isn't production traffic.
 - **One consumer process.** The stream reads every partition in one process. Scaling out means a consumer per partition group, each with its own offsets, and a watermark combined across them.
-- **Local storage.** A SQLite catalog on local disk. Phase 3 moves to a REST catalog and object storage.
-- **Kafka runs in CI, not in the offline demo.** Offline, an in-memory log stands in for the topic behind the same interface; the registry's compatibility rules are only checked against the real registry.
+- **The production stack runs in CI, not in the offline demos.** Offline, an in-memory log stands in for Kafka and a local folder stands in for the warehouse. Kafka, the REST catalog, object storage and Spark run in CI. The registry's compatibility rules and every Spark claim are only checked there.
+- **Object storage is an emulator.** CI uses an S3-compatible emulator, not AWS S3 or MinIO.
 - **Netflix patterns, as described publicly.** Write-audit-publish was popularized by a Netflix talk in 2017, and Iceberg itself began at Netflix. Nothing here describes Netflix's internal systems.
 
 ## Roadmap
 
 - **Phase 2 (done):** Kafka ingestion with a registered Avro contract, event-time watermarks, exactly-once into Iceberg, a finalized billing ledger with adjustments, streaming pacing alerts.
-- **Phase 3:** a REST catalog on object storage, Spark for merge-on-read deletes and `rewrite_data_files`, the stream ported to Flink with a trade-off write-up against Spark Structured Streaming, and a pacing dashboard.
+- **Phase 3 (done):** a REST catalog on object storage, and Spark on the same tables: merge-on-read deletes, `rewrite_data_files`, `rewrite_manifests`, write-audit-publish with `spark.wap.branch`.
+- **Next:** the stream ported to Flink or Spark Structured Streaming, with a trade-off write-up against the Python consumer; a pacing dashboard; real S3 instead of an emulator.
 
 ## Development
 
 ```bash
 pip install -e ".[dev]"
-pytest -q          # 34 offline tests, about 5 minutes; 2 more run against Kafka in CI
+pytest -q          # 35 offline tests, about 5 minutes; 2 more run against Kafka in CI
 ruff check . && ruff format --check .
 adlake demo --warehouse ./warehouse
 pip install -e ".[kafka]"   # the Kafka client, only needed for a real broker
 adlake stream-demo --bootstrap localhost:19092 --registry http://localhost:18081
+
+# REST catalog and S3: see the object-storage job in .github/workflows/ci.yml
+export ADLAKE_REST_URI=http://localhost:8181 ADLAKE_S3_ENDPOINT=http://localhost:9000
+ADLAKE_NAMESPACE=batch adlake demo --warehouse s3://warehouse
+python spark/must_haves.py --batch-namespace batch --stream-namespace stream
 ```
 
 ## Licence

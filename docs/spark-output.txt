@@ -1,0 +1,19 @@
+1. One copy, two engines
+  [PASS] Spark and PyIceberg read the same billing from the same files: 7,198 impressions
+2. Merge-on-read erasure, made physical with Spark procedures
+  vwr_00001: 64 rows. DELETE wrote 9 delete files and rewrote 0 data files; 9 data files still hold the rows
+  [PASS] Merge-on-read DELETE writes delete files and rewrites no data files
+  [PASS] The viewer is hidden from queries but still on disk
+  [PASS] Time travel to before the delete still finds the viewer: 10 rows
+  After rewrite_data_files, rewrite_position_delete_files, rewrite_manifests and expire_snapshots (0 leftover orphans removed): 0 data files, 0 manifests and 0 file statistics hold the viewer
+  [PASS] After the Spark maintenance procedures, nothing on disk holds the viewer
+  [PASS] Time travel to before the erasure is no longer possible
+  [PASS] Billing in Spark still matches PyIceberg after the erasure
+3. Write-audit-publish with spark.wap.branch
+  [PASS] A bad write is caught on its branch and never reaches main: 5 rows without a campaign
+  [PASS] A clean write is fast-forwarded onto main
+4. Compaction with rewrite_data_files
+  24 hourly appends of the stream's beacons (18,987 rows): 24 data files -> 1
+  [PASS] Compaction cut the file count
+  [PASS] Compaction kept every row identical
+0 failed checks. Finished in 37 s.
