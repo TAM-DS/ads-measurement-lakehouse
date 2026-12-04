@@ -19,5 +19,42 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check . && ruff format --check .
       - run: pytest -q
-      - name: End-to-end demo (fails the build if any check fails)
+      - name: Batch demo (fails the build if any check fails)
         run: adlake demo --warehouse "$RUNNER_TEMP/warehouse"
+      - name: Stream demo, in-memory log
+        run: adlake stream-demo --warehouse "$RUNNER_TEMP/warehouse-stream"
+
+  kafka:
+    name: kafka (Redpanda + schema registry)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,kafka]"
+      - name: Start Redpanda
+        run: |
+          docker run -d --name redpanda -p 19092:19092 -p 18081:18081 \
+            docker.redpanda.com/redpandadata/redpanda:v26.2.6 redpanda start \
+            --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092 \
+            --advertise-kafka-addr internal://localhost:9092,external://localhost:19092 \
+            --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:18081 \
+            --mode dev-container --smp 1
+          for i in $(seq 1 60); do
+            curl -sf http://localhost:18081/subjects >/dev/null && break
+            sleep 2
+          done
+          curl -sf http://localhost:18081/subjects
+      - name: Integration tests against Kafka
+        env:
+          ADLAKE_KAFKA_BOOTSTRAP: localhost:19092
+          ADLAKE_SCHEMA_REGISTRY: http://localhost:18081
+        run: pytest -q tests/test_kafka_integration.py -rA
+      - name: Stream demo against Kafka
+        run: >
+          adlake stream-demo --warehouse "$RUNNER_TEMP/warehouse-kafka"
+          --bootstrap localhost:19092 --registry http://localhost:18081
+      - name: Redpanda logs on failure
+        if: failure()
+        run: docker logs redpanda | tail -100

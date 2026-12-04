@@ -1,0 +1,32 @@
+
+1. Publish beacons to an in-memory log under a registered contract
+  41,362 messages on 3 partitions, keyed by ad request, schema id 1
+  [PASS] A beacon that breaks the contract is refused at the producer
+  [PASS] Every message decodes under the registered schema
+
+2. Consume, and crash halfway through a batch
+  Crashed after publishing batch 20's data, before billing and offsets. Stored offsets: {0: 5243, 1: 5213, 2: 5203}
+  [PASS] The consumer crashed mid-batch and resumed from offsets stored in Iceberg
+
+3. Exactly once, end to end
+  [PASS] Every beacon landed exactly once in raw_beacons: 39,393 unique of 41,362 sent
+  [PASS] Every impression appears exactly once in the fact table: 7,212
+
+4. Watermarks, closed days and adjustments
+  Since the restart: 2,054 beacons arrived behind the watermark (allowed lateness 2 h), and 1,222 retries were dropped in the stream before reaching the sink
+  1 day closed while the stream ran; 98 impressions arrived after their day closed and were booked as 53 adjustments
+  [PASS] Days closed on the watermark while data was still flowing
+  [PASS] Late impressions after close were booked as adjustments, not edits
+  [PASS] Invoices (closed day plus adjustments) match what aired exactly: 7,212 invoiced, 7,212 true
+
+5. Pacing alerts from the stream
+  8 alerts; detection lag after the true budget hit: median 84 min, worst 124 min
+  [PASS] One alert for every campaign-day that reached its budget: 8 of 8
+
+6. Erase a viewer without changing any invoice
+  vwr_00000: 14 impressions removed from the fact table; erasure log holds counts only (request_id, campaign_id, day, impressions_removed, completions_removed, erased_at)
+  [PASS] The viewer is erased on disk, data and manifests
+  [PASS] Every invoice is unchanged after the erasure
+  [PASS] The erasure log holds no viewer id
+
+0 failed checks. Finished in 51 s. Warehouse: /tmp/sd-wh

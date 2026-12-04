@@ -22,6 +22,8 @@ from pyiceberg.table import Table
 from pyiceberg.transforms import BucketTransform, DayTransform
 from pyiceberg.types import (
     BooleanType,
+    DateType,
+    IntegerType,
     LongType,
     NestedField,
     StringType,
@@ -32,6 +34,11 @@ NAMESPACE = "ads"
 RAW = f"{NAMESPACE}.raw_beacons"
 FACT = f"{NAMESPACE}.fact_ad_impressions"
 LEDGER = f"{NAMESPACE}.load_ledger"
+OFFSETS = f"{NAMESPACE}.stream_offsets"
+BILLING = f"{NAMESPACE}.billing_daily"
+ADJUSTMENTS = f"{NAMESPACE}.billing_adjustments"
+ERASURES = f"{NAMESPACE}.erasure_log"
+ALERTS = f"{NAMESPACE}.pacing_alerts"
 CAMPAIGN_BUCKETS = 8
 
 RAW_SCHEMA = Schema(
@@ -68,6 +75,51 @@ LEDGER_SCHEMA = Schema(
     NestedField(3, "new_beacons", LongType(), required=True),
 )
 
+OFFSETS_SCHEMA = Schema(
+    NestedField(1, "partition", IntegerType(), required=True),
+    NestedField(2, "next_offset", LongType(), required=True),
+    NestedField(3, "batch_id", StringType(), required=True),
+    NestedField(4, "committed_at", TimestampType(), required=True),
+    NestedField(5, "watermark", TimestampType()),
+)
+
+BILLING_SCHEMA = Schema(
+    NestedField(1, "campaign_id", StringType(), required=True),
+    NestedField(2, "day", DateType(), required=True),
+    NestedField(3, "impressions", LongType(), required=True),
+    NestedField(4, "completions", LongType(), required=True),
+    NestedField(5, "closed_at", TimestampType(), required=True),
+    NestedField(6, "watermark", TimestampType(), required=True),
+)
+
+ADJUSTMENTS_SCHEMA = Schema(
+    NestedField(1, "campaign_id", StringType(), required=True),
+    NestedField(2, "day", DateType(), required=True),
+    NestedField(3, "delta_impressions", LongType(), required=True),
+    NestedField(4, "delta_completions", LongType(), required=True),
+    NestedField(5, "reason", StringType(), required=True),
+    NestedField(6, "batch_id", StringType(), required=True),
+    NestedField(7, "recorded_at", TimestampType(), required=True),
+)
+
+ERASURES_SCHEMA = Schema(
+    NestedField(1, "request_id", StringType(), required=True),
+    NestedField(2, "campaign_id", StringType(), required=True),
+    NestedField(3, "day", DateType(), required=True),
+    NestedField(4, "impressions_removed", LongType(), required=True),
+    NestedField(5, "completions_removed", LongType(), required=True),
+    NestedField(6, "erased_at", TimestampType(), required=True),
+)
+
+ALERTS_SCHEMA = Schema(
+    NestedField(1, "campaign_id", StringType(), required=True),
+    NestedField(2, "day", DateType(), required=True),
+    NestedField(3, "budget", LongType(), required=True),
+    NestedField(4, "hit_at", TimestampType(), required=True),
+    NestedField(5, "detected_at", TimestampType(), required=True),
+    NestedField(6, "batch_id", StringType(), required=True),
+)
+
 RAW_SPEC = PartitionSpec(PartitionField(8, 1000, DayTransform(), "event_day"))
 FACT_SPEC = PartitionSpec(
     PartitionField(6, 1000, DayTransform(), "event_day"),
@@ -93,6 +145,15 @@ def ledger(cat: SqlCatalog) -> Table:
     if cat.table_exists(LEDGER):
         return cat.load_table(LEDGER)
     return cat.create_table(LEDGER, LEDGER_SCHEMA, properties=PROPS)
+
+
+def small_table(cat: SqlCatalog, name: str, schema: Schema) -> Table:
+    """Create an unpartitioned bookkeeping table if it doesn't exist."""
+    if (NAMESPACE,) not in cat.list_namespaces():
+        cat.create_namespace(NAMESPACE)
+    if cat.table_exists(name):
+        return cat.load_table(name)
+    return cat.create_table(name, schema, properties=PROPS)
 
 
 def ensure_tables(cat: SqlCatalog) -> tuple[Table, Table]:
