@@ -32,7 +32,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev,kafka]"
       - name: Start Redpanda
         run: |
           docker run -d --name redpanda -p 19092:19092 -p 18081:18081 \

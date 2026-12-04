@@ -207,7 +207,8 @@ pip install -e ".[dev]"
 pytest -q          # 34 offline tests, about 5 minutes; 2 more run against Kafka in CI
 ruff check . && ruff format --check .
 adlake demo --warehouse ./warehouse
-adlake stream-demo --bootstrap localhost:19092 --registry http://localhost:18081   # real Kafka
+pip install -e ".[kafka]"   # the Kafka client, only needed for a real broker
+adlake stream-demo --bootstrap localhost:19092 --registry http://localhost:18081
 ```
 
 ## Licence
