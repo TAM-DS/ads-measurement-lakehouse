@@ -58,3 +58,54 @@ jobs:
       - name: Redpanda logs on failure
         if: failure()
         run: docker logs redpanda | tail -100
+
+  object-storage:
+    name: object storage (S3 + REST catalog) and Spark
+    runs-on: ubuntu-latest
+    env:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: us-east-1
+      ADLAKE_S3_ENDPOINT: http://localhost:9000
+      ADLAKE_REST_URI: http://localhost:8181
+      ADLAKE_WAREHOUSE: s3://warehouse/
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: pip install -e ".[dev]" "pyspark==3.5.3"
+      - name: Start an S3-compatible store and the Iceberg REST catalog
+        run: |
+          # moto's S3 server stands in for S3 or MinIO (the minio/minio image could not be pulled)
+          nohup moto_server -H 0.0.0.0 -p 9000 > moto.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:9000/ >/dev/null && break; sleep 1; done
+          python -c "from pyarrow import fs; fs.S3FileSystem(access_key='admin', secret_key='password', region='us-east-1', endpoint_override='localhost:9000', scheme='http', allow_bucket_creation=True).create_dir('warehouse')"
+          docker run -d --name rest --network host \
+            -e AWS_ACCESS_KEY_ID=admin -e AWS_SECRET_ACCESS_KEY=password -e AWS_REGION=us-east-1 \
+            -e CATALOG_WAREHOUSE=s3://warehouse/ \
+            -e CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO \
+            -e CATALOG_S3_ENDPOINT=http://localhost:9000 \
+            -e CATALOG_S3_PATH__STYLE__ACCESS=true \
+            apache/iceberg-rest-fixture
+          for i in $(seq 1 60); do curl -sf http://localhost:8181/v1/config && break; sleep 2; done
+          curl -sf http://localhost:8181/v1/config
+      - name: Batch demo on the REST catalog and S3
+        env:
+          ADLAKE_NAMESPACE: batch
+        run: adlake demo --warehouse s3://warehouse
+      - name: Stream demo on the REST catalog and S3
+        env:
+          ADLAKE_NAMESPACE: stream
+        run: adlake stream-demo --warehouse s3://warehouse
+      - name: Spark runs the four must-haves on the same tables
+        run: python spark/must_haves.py --batch-namespace batch --stream-namespace stream
+      - name: Container logs on failure
+        if: failure()
+        run: |
+          docker logs rest 2>&1 | tail -80
+          tail -30 moto.log

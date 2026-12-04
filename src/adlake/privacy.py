@@ -33,15 +33,16 @@ same job without rewriting data.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 
-import duckdb
 import fastavro
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 from pyiceberg.expressions import EqualTo
 from pyiceberg.table import Table
 
 from adlake.load import day_range
 from adlake.maintenance import expire_snapshots, remove_orphan_files
+from adlake.storage import table_store
 
 
 @dataclass
@@ -74,20 +75,23 @@ def _count(table: Table, viewer_id: str, snapshot_id: int | None = None) -> int:
     return scan.to_arrow().num_rows
 
 
-def files_holding(warehouse: Path, viewer_id: str) -> int:
-    """Read every Parquet file on disk, referenced or not, and count those that still
-    contain a row for this viewer. This is the physical check, below Iceberg."""
-    files = sorted((warehouse / "data").rglob("*.parquet"))
-    if not files:
-        return 0
-    con = duckdb.connect()
-    paths = [str(p) for p in files]
-    rows = con.execute(
-        "select count(distinct filename) from read_parquet(?, filename = true, "
-        "union_by_name = true) where viewer_id = ?",
-        [paths, viewer_id],
-    ).fetchone()
-    return int(rows[0])
+def files_holding(tables: list[Table], viewer_id: str) -> int:
+    """Read every Parquet file under each table's location, referenced or not, and
+    count those that still contain a row for this viewer. This is the physical check,
+    below Iceberg, on local disk or S3. Files without a viewer_id column (position
+    delete files, for example) can't hold the viewer and are skipped."""
+    hits = 0
+    for table in tables:
+        store = table_store(table)
+        for f in store.files(table.location().rstrip("/") + "/data", ".parquet"):
+            with store.open(f.path) as fh:
+                pf = pq.ParquetFile(fh)
+                if "viewer_id" not in pf.schema_arrow.names:
+                    continue
+                column = pf.read(columns=["viewer_id"]).column("viewer_id")
+                if pc.any(pc.equal(column, viewer_id)).as_py():
+                    hits += 1
+    return hits
 
 
 def _mentions(value: object, needle: bytes) -> bool:
@@ -102,16 +106,19 @@ def _mentions(value: object, needle: bytes) -> bool:
     return False
 
 
-def manifests_holding(warehouse: Path, viewer_id: str) -> int:
-    """Decode every Avro manifest and manifest list on disk, referenced or not, and
-    count those that mention this viewer (for example as a column min or max).
-    The files are deflate-compressed, so a byte search would prove nothing."""
+def manifests_holding(tables: list[Table], viewer_id: str) -> int:
+    """Decode every Avro manifest and manifest list under each table's location,
+    referenced or not, and count those that mention this viewer (for example as a
+    column min or max). The files are deflate-compressed, so a byte search would
+    prove nothing."""
     needle = viewer_id.encode()
     hits = 0
-    for path in (warehouse / "data").rglob("metadata/*.avro"):
-        with open(path, "rb") as fh:
-            if any(_mentions(record, needle) for record in fastavro.reader(fh)):
-                hits += 1
+    for table in tables:
+        store = table_store(table)
+        for f in store.files(table.location().rstrip("/") + "/metadata", ".avro", recursive=False):
+            with store.open(f.path) as fh:
+                if any(_mentions(record, needle) for record in fastavro.reader(fh)):
+                    hits += 1
     return hits
 
 
@@ -132,7 +139,7 @@ def in_column_bounds(table: Table, viewer_id: str) -> int:
     return hits
 
 
-def erase_viewer(tables: list[Table], warehouse: Path, viewer_id: str) -> ErasureReport:
+def erase_viewer(tables: list[Table], viewer_id: str) -> ErasureReport:
     before_ids = {}
     rows_before = 0
     bounds_before = sum(in_column_bounds(t, viewer_id) for t in tables)
@@ -152,8 +159,8 @@ def erase_viewer(tables: list[Table], warehouse: Path, viewer_id: str) -> Erasur
 
     in_current = sum(_count(t, viewer_id) for t in tables)
     reachable = sum(_count(t, viewer_id, before_ids[t.name()]) for t in tables)
-    on_disk_before = files_holding(warehouse, viewer_id)
-    manifests_before = manifests_holding(warehouse, viewer_id)
+    on_disk_before = files_holding(tables, viewer_id)
+    manifests_before = manifests_holding(tables, viewer_id)
 
     for t in tables:  # seal: one more rewrite of the affected days
         days = affected[t.name()]
@@ -180,8 +187,8 @@ def erase_viewer(tables: list[Table], warehouse: Path, viewer_id: str) -> Erasur
         bounds_holding_viewer_before=bounds_before,
         snapshots_expired=expired,
         orphan_files_removed=removed,
-        files_holding_viewer_after=files_holding(warehouse, viewer_id),
+        files_holding_viewer_after=files_holding(tables, viewer_id),
         manifests_holding_viewer_before_cleanup=manifests_before,
-        manifests_holding_viewer_after=manifests_holding(warehouse, viewer_id),
+        manifests_holding_viewer_after=manifests_holding(tables, viewer_id),
         bounds_holding_viewer_after=sum(in_column_bounds(t, viewer_id) for t in tables),
     )

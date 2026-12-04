@@ -12,9 +12,14 @@ arrived.
 
 from __future__ import annotations
 
+import hashlib
+import os
+import tempfile
 from pathlib import Path
 
 import pyarrow as pa
+from pyiceberg.catalog import Catalog
+from pyiceberg.catalog.rest import RestCatalog
 from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
@@ -30,7 +35,7 @@ from pyiceberg.types import (
     TimestampType,
 )
 
-NAMESPACE = "ads"
+NAMESPACE = os.environ.get("ADLAKE_NAMESPACE", "ads")
 RAW = f"{NAMESPACE}.raw_beacons"
 FACT = f"{NAMESPACE}.fact_ad_impressions"
 LEDGER = f"{NAMESPACE}.load_ledger"
@@ -129,17 +134,74 @@ FACT_SPEC = PartitionSpec(
 PROPS = {"format-version": "2", "write.target-file-size-bytes": str(128 * 1024 * 1024)}
 
 
-def catalog(warehouse: Path) -> SqlCatalog:
-    warehouse = warehouse.resolve()
-    (warehouse / "data").mkdir(parents=True, exist_ok=True)
+def _s3_properties() -> dict[str, str]:
+    """S3 settings from the environment, for MinIO or AWS. Only what's set is passed."""
+    env = {
+        "s3.endpoint": os.environ.get("ADLAKE_S3_ENDPOINT"),
+        "s3.access-key-id": os.environ.get("AWS_ACCESS_KEY_ID"),
+        "s3.secret-access-key": os.environ.get("AWS_SECRET_ACCESS_KEY"),
+        "s3.region": os.environ.get("AWS_REGION", "us-east-1"),
+    }
+    props = {k: v for k, v in env.items() if v}
+    if "s3.endpoint" in props:
+        props["s3.path-style-access"] = "true"
+    return props
+
+
+def catalog(warehouse: str | Path) -> Catalog:
+    """The Iceberg catalog.
+
+    - `ADLAKE_REST_URI` set: an Iceberg REST catalog, with the warehouse in object
+      storage (`ADLAKE_WAREHOUSE`, default `s3://warehouse/`).
+    - `warehouse` is an `s3://` URI: tables in object storage, catalog in a local
+      SQLite file.
+    - Otherwise: everything under a local folder.
+    """
+    rest = os.environ.get("ADLAKE_REST_URI")
+    if rest:
+        return RestCatalog(
+            "adlake",
+            uri=rest,
+            warehouse=os.environ.get("ADLAKE_WAREHOUSE", "s3://warehouse/"),
+            **_s3_properties(),
+        )
+    text = str(warehouse)
+    if text.startswith("s3://"):
+        key = hashlib.sha256(text.encode()).hexdigest()[:12]
+        db = Path(tempfile.gettempdir()) / f"adlake-catalog-{key}.db"
+        return SqlCatalog("adlake", uri=f"sqlite:///{db}", warehouse=text, **_s3_properties())
+    local = Path(text).resolve()
+    (local / "data").mkdir(parents=True, exist_ok=True)
     return SqlCatalog(
         "adlake",
-        uri=f"sqlite:///{warehouse / 'catalog.db'}",
-        warehouse=f"file://{warehouse / 'data'}",
+        uri=f"sqlite:///{local / 'catalog.db'}",
+        warehouse=f"file://{local / 'data'}",
     )
 
 
-def ledger(cat: SqlCatalog) -> Table:
+def reset(warehouse: str | Path) -> None:
+    """Start a demo from nothing: drop every table in the namespace and delete what's
+    left of its files, on local disk or in object storage."""
+    from adlake.storage import table_store
+
+    text = str(warehouse)
+    if not os.environ.get("ADLAKE_REST_URI") and not text.startswith("s3://"):
+        import shutil
+
+        shutil.rmtree(Path(text), ignore_errors=True)
+        return
+    cat = catalog(warehouse)
+    if (NAMESPACE,) not in cat.list_namespaces():
+        return
+    for ident in cat.list_tables(NAMESPACE):
+        table = cat.load_table(ident)
+        location = table.location()
+        store = table_store(table)
+        cat.drop_table(ident)
+        store.delete_tree(location)
+
+
+def ledger(cat: Catalog) -> Table:
     """The load ledger: one row per batch that finished loading. Snapshot summaries
     would vanish when old snapshots expire; the ledger keeps the idempotency keys."""
     if cat.table_exists(LEDGER):
@@ -147,7 +209,7 @@ def ledger(cat: SqlCatalog) -> Table:
     return cat.create_table(LEDGER, LEDGER_SCHEMA, properties=PROPS)
 
 
-def small_table(cat: SqlCatalog, name: str, schema: Schema) -> Table:
+def small_table(cat: Catalog, name: str, schema: Schema) -> Table:
     """Create an unpartitioned bookkeeping table if it doesn't exist."""
     if (NAMESPACE,) not in cat.list_namespaces():
         cat.create_namespace(NAMESPACE)
@@ -156,7 +218,7 @@ def small_table(cat: SqlCatalog, name: str, schema: Schema) -> Table:
     return cat.create_table(name, schema, properties=PROPS)
 
 
-def ensure_tables(cat: SqlCatalog) -> tuple[Table, Table]:
+def ensure_tables(cat: Catalog) -> tuple[Table, Table]:
     """Create both tables if missing. Each starts with an empty snapshot, so a
     write-audit-publish branch always has something to branch from."""
     if (NAMESPACE,) not in cat.list_namespaces():

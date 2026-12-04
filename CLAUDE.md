@@ -13,6 +13,8 @@ behaviour; every claim in it is backed by a demo check or a test.
   the audit is wrong, and ask Tracy before changing it.
 - **Erasure is proven on disk.** `privacy.py` reads every Parquet file and decodes
   every manifest. Don't replace that proof with a query against the current snapshot.
+- **Storage goes through `storage.py`.** Maintenance and the erasure proof must work
+  on local disk and S3 alike. Never use `os`, `pathlib` or `open()` on table files.
 - **Expiry cutoffs are timezone-aware.** PyIceberg reads naive datetimes as UTC.
 - **Invoices are immutable.** A closed day in `billing_daily` is never updated; late
   data is booked to `billing_adjustments`. Erasure never un-bills.
@@ -30,6 +32,9 @@ ruff check . && ruff format --check .
 adlake demo --warehouse ./warehouse   # exits non-zero if any check fails
 adlake stream-demo                     # in-memory log; add --bootstrap/--registry for Kafka
 ```
+
+Kafka, the REST catalog with S3, and Spark (`spark/must_haves.py`) run in CI; see
+`.github/workflows/ci.yml` for how to start them.
 
 ## Conventions
 

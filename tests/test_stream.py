@@ -137,7 +137,7 @@ def test_erasure_changes_the_fact_table_but_no_invoice(tmp_path):
     removed = billing.record_erasure(fact, viewer, "req-1")
     assert removed > 0
     assert billing.record_erasure(fact, viewer, "req-1") == 0  # rerun books nothing twice
-    assert erase_viewer([raw, fact], warehouse, viewer).erased
+    assert erase_viewer([raw, fact], viewer).erased
     assert fact_rows(cat).num_rows == sum(ds.true_impressions.values()) - removed
     assert billing.invoices() == ds.true_impressions
     # a later reconcile must not mistake the erasure for a correction

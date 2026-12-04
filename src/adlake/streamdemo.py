@@ -7,10 +7,8 @@ to a real Kafka topic through a real schema registry (CI runs it against Redpand
 from __future__ import annotations
 
 import argparse
-import shutil
 import statistics
 import time
-from pathlib import Path
 
 import duckdb
 
@@ -22,7 +20,7 @@ from adlake.privacy import erase_viewer
 from adlake.registry import HttpRegistry, LocalRegistry
 from adlake.source import KafkaLog, MemoryLog, publish
 from adlake.stream import CrashInjected, StreamProcessor
-from adlake.tables import ALERTS, ERASURES, catalog
+from adlake.tables import ALERTS, ERASURES, FACT, RAW, catalog, reset
 
 
 def _create_topic(bootstrap: str, topic: str, partitions: int) -> None:
@@ -38,9 +36,8 @@ def _create_topic(bootstrap: str, topic: str, partitions: int) -> None:
 
 
 def stream_demo(args: argparse.Namespace) -> int:
-    warehouse = Path(args.warehouse)
-    if warehouse.exists():
-        shutil.rmtree(warehouse)
+    warehouse = args.warehouse
+    reset(warehouse)
     checks = Checks()
     started = time.time()
     kafka = bool(args.bootstrap)
@@ -108,8 +105,8 @@ def stream_demo(args: argparse.Namespace) -> int:
     )
 
     heading(3, "Exactly once, end to end")
-    fact = cat.load_table("ads.fact_ad_impressions")
-    raw = cat.load_table("ads.raw_beacons")
+    fact = cat.load_table(FACT)
+    raw = cat.load_table(RAW)
     rows = fact.scan().to_arrow()
     ids = rows.column("impression_id").to_pylist()
     checks.check(
@@ -188,7 +185,7 @@ def stream_demo(args: argparse.Namespace) -> int:
     heading(6, "Erase a viewer without changing any invoice")
     viewer = min(rows.column("viewer_id").to_pylist())
     removed = billing.record_erasure(fact, viewer, request_id="req-0001")
-    report = erase_viewer([raw, fact], warehouse, viewer)
+    report = erase_viewer([raw, fact], viewer)
     erased_log = cat.load_table(ERASURES)
     print(
         f"  {viewer}: {removed} impressions removed from the fact table; "

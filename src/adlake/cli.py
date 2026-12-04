@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import shutil
 import sys
 import time
 from collections import Counter
-from pathlib import Path
 
 import duckdb
 
@@ -17,7 +15,7 @@ from adlake.load import load_batch
 from adlake.maintenance import _fingerprint, cleanup, compact, file_stats, files_scanned
 from adlake.pacing import pacing_report
 from adlake.privacy import erase_viewer
-from adlake.tables import catalog, ensure_tables, ledger
+from adlake.tables import catalog, ensure_tables, ledger, reset
 
 OK, FAIL = "PASS", "FAIL"
 
@@ -60,9 +58,8 @@ def completions(fact_rows) -> dict:
 
 
 def demo(args: argparse.Namespace) -> int:
-    warehouse = Path(args.warehouse)
-    if warehouse.exists():
-        shutil.rmtree(warehouse)
+    warehouse = args.warehouse
+    reset(warehouse)
     checks = Checks()
     started = time.time()
 
@@ -211,7 +208,7 @@ def demo(args: argparse.Namespace) -> int:
     # The lowest viewer id is the hardest case: it is a min value in the column
     # statistics of many files, so it lives in metadata as well as in data.
     viewer = min(rows.column("viewer_id").to_pylist())
-    er = erase_viewer([raw, fact], warehouse, viewer)
+    er = erase_viewer([raw, fact], viewer)
     print(
         f"  {viewer}: {er.rows_before} rows across both tables, and the min or max value "
         f"in {er.bounds_holding_viewer_before} file statistics"
