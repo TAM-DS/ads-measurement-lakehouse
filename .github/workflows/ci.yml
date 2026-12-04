@@ -60,7 +60,7 @@ jobs:
         run: docker logs redpanda | tail -100
 
   object-storage:
-    name: object storage (MinIO + REST catalog) and Spark
+    name: object storage (S3 + REST catalog) and Spark
     runs-on: ubuntu-latest
     env:
       AWS_ACCESS_KEY_ID: admin
@@ -79,12 +79,11 @@ jobs:
           distribution: temurin
           java-version: "17"
       - run: pip install -e ".[dev]" "pyspark==3.5.3"
-      - name: Start MinIO and the Iceberg REST catalog
+      - name: Start an S3-compatible store and the Iceberg REST catalog
         run: |
-          docker run -d --name minio --network host \
-            -e MINIO_ROOT_USER=admin -e MINIO_ROOT_PASSWORD=password \
-            minio/minio server /data --console-address :9001
-          for i in $(seq 1 30); do curl -sf http://localhost:9000/minio/health/live && break; sleep 2; done
+          # moto's S3 server stands in for S3 or MinIO (MinIO no longer publishes images)
+          nohup moto_server -H 0.0.0.0 -p 9000 > moto.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:9000/ >/dev/null && break; sleep 1; done
           python -c "from pyarrow import fs; fs.S3FileSystem(access_key='admin', secret_key='password', region='us-east-1', endpoint_override='localhost:9000', scheme='http', allow_bucket_creation=True).create_dir('warehouse')"
           docker run -d --name rest --network host \
             -e AWS_ACCESS_KEY_ID=admin -e AWS_SECRET_ACCESS_KEY=password -e AWS_REGION=us-east-1 \
@@ -95,11 +94,11 @@ jobs:
             apache/iceberg-rest-fixture
           for i in $(seq 1 60); do curl -sf http://localhost:8181/v1/config && break; sleep 2; done
           curl -sf http://localhost:8181/v1/config
-      - name: Batch demo on the REST catalog and MinIO
+      - name: Batch demo on the REST catalog and S3
         env:
           ADLAKE_NAMESPACE: batch
         run: adlake demo --warehouse s3://warehouse
-      - name: Stream demo on the REST catalog and MinIO
+      - name: Stream demo on the REST catalog and S3
         env:
           ADLAKE_NAMESPACE: stream
         run: adlake stream-demo --warehouse s3://warehouse
@@ -109,4 +108,4 @@ jobs:
         if: failure()
         run: |
           docker logs rest 2>&1 | tail -80
-          docker logs minio 2>&1 | tail -30
+          tail -30 moto.log
