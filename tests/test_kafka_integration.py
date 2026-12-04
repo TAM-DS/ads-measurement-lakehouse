@@ -53,9 +53,8 @@ def test_stream_from_kafka_survives_a_crash_and_bills_exactly(tmp_path):
     from confluent_kafka.admin import AdminClient, NewTopic
 
     topic = f"ad_beacons_{uuid.uuid4().hex[:8]}"
-    AdminClient({"bootstrap.servers": BOOTSTRAP}).create_topics(
-        [NewTopic(topic, num_partitions=3, replication_factor=1)]
-    )[topic].result()
+    admin = AdminClient({"bootstrap.servers": BOOTSTRAP})  # keep a reference until it's done
+    admin.create_topics([NewTopic(topic, num_partitions=3, replication_factor=1)])[topic].result()
 
     ds = generate(seed=5, days=2, requests_per_day=300, viewers=60, simulate_ctv_outage=True)
     rows = sorted(
