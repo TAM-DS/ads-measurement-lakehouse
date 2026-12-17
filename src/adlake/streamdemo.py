@@ -9,35 +9,33 @@ from __future__ import annotations
 import argparse
 import statistics
 import time
+from datetime import timedelta
+from importlib.util import find_spec
+from uuid import uuid4
 
 import duckdb
 
 from adlake.billing import Billing
 from adlake.cli import Checks, heading
-from adlake.contracts import SUBJECT, TOPIC, decode, encode, schema_json
+from adlake.contracts import TOPIC, decode, encode, schema_json
 from adlake.generator import generate
 from adlake.privacy import erase_viewer
 from adlake.registry import HttpRegistry, LocalRegistry
 from adlake.source import KafkaLog, MemoryLog, publish
 from adlake.stream import CrashInjected, StreamProcessor
-from adlake.tables import ALERTS, ERASURES, FACT, RAW, catalog, reset
+from adlake.tables import ALERTS, ERASURES, FACT, RAW, DemoError, demo_catalog
 
 
 def _create_topic(bootstrap: str, topic: str, partitions: int) -> None:
     from confluent_kafka.admin import AdminClient, NewTopic
 
     admin = AdminClient({"bootstrap.servers": bootstrap})
-    if topic in admin.list_topics(timeout=10).topics:
-        admin.delete_topics([topic])[topic].result()
-        time.sleep(2)
     admin.create_topics([NewTopic(topic, num_partitions=partitions, replication_factor=1)])[
         topic
     ].result()
 
 
 def stream_demo(args: argparse.Namespace) -> int:
-    warehouse = args.warehouse
-    reset(warehouse)
     checks = Checks()
     started = time.time()
     kafka = bool(args.bootstrap)
@@ -51,25 +49,35 @@ def stream_demo(args: argparse.Namespace) -> int:
     ds = generate(
         seed=args.seed, days=args.days, requests_per_day=args.requests, simulate_ctv_outage=True
     )
+    crash_at = args.crash_at or min(20, len(ds.batches))
+    if crash_at > len(ds.batches):
+        raise DemoError(f"--crash-at must be between 1 and {len(ds.batches)} for this sample.")
+    if kafka and find_spec("confluent_kafka") is None:
+        raise DemoError("Install confluent-kafka or omit --bootstrap for the local demo.")
+    warehouse, cat = demo_catalog(args.warehouse)
     beacons = sorted(
         (r for b in ds.batches for r in b.beacons.to_pylist()),
         key=lambda r: (r["received_ts"], r["beacon_id"]),
     )
     registry = HttpRegistry(args.registry) if args.registry else LocalRegistry()
+    topic = f"{TOPIC}_{uuid4().hex}" if kafka or args.registry else TOPIC
     if kafka:
-        _create_topic(args.bootstrap, TOPIC, args.partitions)
-        sent = publish(beacons, registry, bootstrap=args.bootstrap)
-        log_factory = lambda: KafkaLog(args.bootstrap)  # noqa: E731
+        _create_topic(args.bootstrap, topic, args.partitions)
+        print(f"  Created demo topic: {topic}", flush=True)
+        sent = publish(beacons, registry, bootstrap=args.bootstrap, topic=topic)
+
+        def log_factory() -> KafkaLog:
+            return KafkaLog(args.bootstrap, topic)
     else:
         memory = MemoryLog(args.partitions)
-        sent = publish(beacons, registry, sink=memory)
+        sent = publish(beacons, registry, sink=memory, topic=topic)
 
         def log_factory() -> MemoryLog:
             fresh = MemoryLog(args.partitions)
             fresh.data = memory.data
             return fresh
 
-    schema_id = registry.register(SUBJECT, schema_json())
+    schema_id = registry.register(f"{topic}-value", schema_json())
     print(
         f"  {sent:,} messages on {args.partitions} partitions, keyed by ad request, "
         f"schema id {schema_id}"
@@ -83,25 +91,42 @@ def stream_demo(args: argparse.Namespace) -> int:
     checks.check("A beacon that breaks the contract is refused at the producer", rejected)
     checks.check(
         "Every message decodes under the registered schema",
-        decode(encode(beacons[0], schema_id))[0] == schema_id,
+        all(decode(encode(b, schema_id)) == (schema_id, b) for b in beacons),
     )
 
     heading(2, "Consume, and crash halfway through a batch")
-    cat = catalog(warehouse)
+    first = log_factory()
     try:
-        StreamProcessor(cat, log_factory(), ds.campaigns, crash=("load", args.crash_at)).run()
-        crashed = False
+        StreamProcessor(cat, first, ds.campaigns, crash=("load", crash_at)).run()
     except CrashInjected:
-        crashed = True
-    resume_from = StreamProcessor(cat, log_factory(), ds.campaigns).stored_positions()
-    print(
-        f"  Crashed after publishing batch {args.crash_at}'s data, before billing and "
-        f"offsets. Stored offsets: {resume_from}"
-    )
-    stats = StreamProcessor(cat, log_factory(), ds.campaigns).run()
+        pass
+    else:
+        checks.check("The consumer reached the requested crash point", False)
+        return 1
+    finally:
+        if kafka:
+            first.close()
+
+    second = log_factory()
+    try:
+        resumed = StreamProcessor(cat, second, ds.campaigns)
+        resume_from = resumed.stored_positions()
+        print(
+            f"  Crashed after publishing batch {crash_at}'s data, before billing and "
+            f"offsets. Stored offsets: {resume_from}"
+        )
+        stats = resumed.run()
+    finally:
+        if kafka:
+            second.close()
+    # Before the first commit the correct restart position is the beginning.
+    expected = sum(len(b.beacons) for b in ds.batches[: crash_at - 1])
+    interrupted = ds.batches[crash_at - 1].arrival_start + timedelta(hours=1)
     checks.check(
-        "The consumer crashed mid-batch and resumed from offsets stored in Iceberg",
-        crashed and sum(resume_from.values()) > 0,
+        "The consumer replayed the interrupted batch and reached the end of the log",
+        sum(resume_from.values()) == expected
+        and stats.batches[0].batch_id == f"s{interrupted:%Y%m%dT%H%M}"
+        and sum(resumed.stored_positions().values()) == sent,
     )
 
     heading(3, "Exactly once, end to end")
@@ -109,9 +134,10 @@ def stream_demo(args: argparse.Namespace) -> int:
     raw = cat.load_table(RAW)
     rows = fact.scan().to_arrow()
     ids = rows.column("impression_id").to_pylist()
+    raw_ids = raw.scan(selected_fields=("beacon_id",)).to_arrow().column("beacon_id").to_pylist()
     checks.check(
         "Every beacon landed exactly once in raw_beacons",
-        raw.scan().to_arrow().num_rows == ds.total_beacons,
+        len(raw_ids) == ds.total_beacons and set(raw_ids) == {b["beacon_id"] for b in beacons},
         f"{ds.total_beacons:,} unique of {sent:,} sent",
     )
     checks.check(
@@ -122,8 +148,12 @@ def stream_demo(args: argparse.Namespace) -> int:
 
     heading(4, "Watermarks, closed days and adjustments")
     late = stats.total("late_beacons")
-    closed_live = sum(len(b.days_closed) for b in stats.batches if b.status != "final")
-    adjusted = stats.total("adjusted_impressions")
+    # Include days and adjustments committed before a user-selected late crash.
+    billing = Billing(cat)
+    closed_days = set(billing.daily.scan().to_arrow().column("day").to_pylist())
+    closed_live = len(closed_days - set(stats.batches[-1].days_closed))
+    adjustments = billing.adjustments.scan().to_arrow()
+    adjusted = sum(adjustments.column("delta_impressions").to_pylist())
     print(
         f"  Since the restart: {late:,} beacons arrived behind the watermark (allowed "
         f"lateness 2 h), and {stats.total('duplicates_dropped'):,} retries were dropped "
@@ -133,12 +163,21 @@ def stream_demo(args: argparse.Namespace) -> int:
     print(
         f"  {closed_live} {days} closed while the stream ran; {adjusted:,} impressions "
         f"arrived after their day closed and were booked as "
-        f"{stats.total('adjustments')} adjustments"
+        f"{len(adjustments)} adjustments"
     )
-    billing = Billing(cat)
     invoices = billing.invoices()
-    checks.check("Days closed on the watermark while data was still flowing", closed_live > 0)
-    checks.check("Late impressions after close were booked as adjustments, not edits", adjusted > 0)
+    benchmark = (args.seed, args.days, args.requests, args.partitions) == (7, 2, 4000, 3)
+    if benchmark or closed_live:
+        checks.check("Days closed on the watermark while data was still flowing", closed_live > 0)
+    else:
+        checks.check(
+            "All event days closed at end of input",
+            closed_days == {d for _, d in ds.true_impressions},
+        )
+    if benchmark or adjusted:
+        checks.check("Late impressions after close were booked as adjustments", adjusted > 0)
+    else:
+        print("  [INFO] No post-close impressions in this sample. Checking every invoice below.")
     checks.check(
         "Invoices (closed day plus adjustments) match what aired exactly",
         invoices == ds.true_impressions,
@@ -178,12 +217,13 @@ def stream_demo(args: argparse.Namespace) -> int:
         )
     checks.check(
         "One alert for every campaign-day that reached its budget",
-        {(r["campaign_id"], r["day"]) for r in alerts.to_pylist()} == over,
+        len(alerts) == len(over)
+        and {(r["campaign_id"], r["day"]) for r in alerts.to_pylist()} == over,
         f"{len(alerts)} of {len(over)}",
     )
 
     heading(6, "Erase a viewer without changing any invoice")
-    viewer = min(rows.column("viewer_id").to_pylist())
+    viewer = min(rows.column("viewer_id").to_pylist(), default=beacons[0]["viewer_id"])
     removed = billing.record_erasure(fact, viewer, request_id="req-0001")
     report = erase_viewer([raw, fact], viewer)
     erased_log = cat.load_table(ERASURES)
@@ -199,6 +239,7 @@ def stream_demo(args: argparse.Namespace) -> int:
         "The erasure log holds no viewer id", "viewer_id" not in erased_log.schema().column_names
     )
 
+    cat.close()
     print(
         f"\n{len(checks.failed)} failed checks. Finished in {time.time() - started:.0f} s. "
         f"Warehouse: {warehouse}"

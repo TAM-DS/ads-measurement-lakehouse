@@ -6,7 +6,7 @@
 
 2. Consume, and crash halfway through a batch
   Crashed after publishing batch 20's data, before billing and offsets. Stored offsets: {0: 5243, 1: 5213, 2: 5203}
-  [PASS] The consumer crashed mid-batch and resumed from offsets stored in Iceberg
+  [PASS] The consumer replayed the interrupted batch and reached the end of the log
 
 3. Exactly once, end to end
   [PASS] Every beacon landed exactly once in raw_beacons: 39,393 unique of 41,362 sent
@@ -16,7 +16,7 @@
   Since the restart: 2,054 beacons arrived behind the watermark (allowed lateness 2 h), and 1,222 retries were dropped in the stream before reaching the sink
   1 day closed while the stream ran; 98 impressions arrived after their day closed and were booked as 53 adjustments
   [PASS] Days closed on the watermark while data was still flowing
-  [PASS] Late impressions after close were booked as adjustments, not edits
+  [PASS] Late impressions after close were booked as adjustments
   [PASS] Invoices (closed day plus adjustments) match what aired exactly: 7,212 invoiced, 7,212 true
 
 5. Pacing alerts from the stream
@@ -29,4 +29,4 @@
   [PASS] Every invoice is unchanged after the erasure
   [PASS] The erasure log holds no viewer id
 
-0 failed checks. Finished in 51 s. Warehouse: /tmp/sd-wh
+0 failed checks. Finished in 59 s. Warehouse: warehouse-stream

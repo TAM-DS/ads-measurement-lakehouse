@@ -132,8 +132,9 @@ def publish(
     """Register the contract, then publish beacons in the order the server received them.
     Every message is encoded against the registered schema, so a beacon that breaks the
     contract fails here, at the producer, not downstream."""
-    registry.set_compatibility(SUBJECT, "BACKWARD")
-    schema_id = registry.register(SUBJECT, schema_json())
+    subject = SUBJECT if topic == TOPIC else f"{topic}-value"
+    registry.set_compatibility(subject, "BACKWARD")
+    schema_id = registry.register(subject, schema_json())
     producer = None
     if bootstrap:
         from confluent_kafka import Producer

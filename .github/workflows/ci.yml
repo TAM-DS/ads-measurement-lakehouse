@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -16,7 +20,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install -e ".[dev]"
+      - name: Install the package as a user would
+        run: python -m pip install ".[dev]"
       - run: ruff check . && ruff format --check .
       - run: pytest -q
       - name: Batch demo (fails the build if any check fails)

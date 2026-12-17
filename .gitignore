@@ -1,4 +1,6 @@
 warehouse/
+warehouse-stream/
+adlake-run-*/
 __pycache__/
 *.egg-info/
 .pytest_cache/

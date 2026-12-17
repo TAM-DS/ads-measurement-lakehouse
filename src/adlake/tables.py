@@ -16,11 +16,13 @@ import hashlib
 import os
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 import pyarrow as pa
 from pyiceberg.catalog import Catalog
 from pyiceberg.catalog.rest import RestCatalog
 from pyiceberg.catalog.sql import SqlCatalog
+from pyiceberg.exceptions import NamespaceAlreadyExistsError
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.table import Table
@@ -179,26 +181,48 @@ def catalog(warehouse: str | Path) -> Catalog:
     )
 
 
-def reset(warehouse: str | Path) -> None:
-    """Start a demo from nothing: drop every table in the namespace and delete what's
-    left of its files, on local disk or in object storage."""
-    from adlake.storage import table_store
+class DemoError(Exception):
+    """A demo configuration the caller can correct."""
 
-    text = str(warehouse)
-    if not os.environ.get("ADLAKE_REST_URI") and not text.startswith("s3://"):
-        import shutil
 
-        shutil.rmtree(Path(text), ignore_errors=True)
-        return
-    cat = catalog(warehouse)
-    if (NAMESPACE,) not in cat.list_namespaces():
-        return
-    for ident in cat.list_tables(NAMESPACE):
-        table = cat.load_table(ident)
-        location = table.location()
-        store = table_store(table)
-        cat.drop_table(ident)
-        store.delete_tree(location)
+def demo_catalog(warehouse: str) -> tuple[str, Catalog]:
+    """Reserve a fresh catalog before running maintenance or viewer erasure."""
+    if not warehouse.strip():
+        raise DemoError("--warehouse needs a directory or an s3:// URI")
+    if os.environ.get("ADLAKE_REST_URI") or warehouse.startswith("s3://"):
+        cat = catalog(warehouse)
+        # With direct S3 the local SQLite catalog can be lost while objects
+        # survive. Give the demo its own prefix even on a brand new machine.
+        props = {}
+        if isinstance(cat, SqlCatalog):
+            props["location"] = f"{warehouse.rstrip('/')}/adlake-run-{uuid4().hex}"
+        try:
+            cat.create_namespace(NAMESPACE, properties=props)
+        except NamespaceAlreadyExistsError as exc:
+            cat.close()
+            raise DemoError(
+                f"Namespace {NAMESPACE!r} exists. Set ADLAKE_NAMESPACE to a fresh demo namespace."
+            ) from exc
+        return warehouse, cat
+
+    if "://" in warehouse:
+        raise DemoError("--warehouse needs a local directory or an s3:// URI")
+    path = Path(warehouse).expanduser()
+    try:
+        try:
+            path.mkdir(parents=True)
+        except FileExistsError:
+            if not path.is_dir():
+                raise DemoError(
+                    f"{path} is not a directory. Choose a new --warehouse folder."
+                ) from None
+            path = Path(tempfile.mkdtemp(prefix="adlake-run-", dir=path))
+            print(f"  Preserving existing folder. New warehouse: {path}", flush=True)
+    except OSError as exc:
+        raise DemoError(
+            f"Cannot create a warehouse at {path}. Choose a writable --warehouse folder."
+        ) from exc
+    return str(path), catalog(path)
 
 
 def ledger(cat: Catalog) -> Table:
