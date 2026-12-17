@@ -32,6 +32,7 @@ same job without rewriting data.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import fastavro
@@ -128,6 +129,9 @@ def in_column_bounds(table: Table, viewer_id: str) -> int:
     so the proof checks the bounds of every live file too. Returns the number of
     bounds that contain the id."""
     table.refresh()
+    snapshot = table.current_snapshot()
+    if snapshot is None or not snapshot.manifests(table.io):
+        return 0
     files = table.inspect.files()
     needle = viewer_id.encode()
     hits = 0
@@ -154,8 +158,9 @@ def erase_viewer(tables: list[Table], viewer_id: str) -> ErasureReport:
         affected[t.name()] = {ts.date() for ts in mine.column("event_ts").to_pylist()}
 
     for t in tables:
-        t.delete(EqualTo("viewer_id", viewer_id), snapshot_properties={"adlake.op": "erasure"})
-        t.refresh()
+        if affected[t.name()]:
+            t.delete(EqualTo("viewer_id", viewer_id), snapshot_properties={"adlake.op": "erasure"})
+            t.refresh()
 
     in_current = sum(_count(t, viewer_id) for t in tables)
     reachable = sum(_count(t, viewer_id, before_ids[t.name()]) for t in tables)
@@ -166,11 +171,18 @@ def erase_viewer(tables: list[Table], viewer_id: str) -> ErasureReport:
         days = affected[t.name()]
         if days:
             scope = day_range(days)
-            t.overwrite(
-                t.scan(row_filter=scope).to_arrow(),
-                overwrite_filter=scope,
-                snapshot_properties={"adlake.op": "erasure-seal"},
-            )
+            remaining = t.scan(row_filter=scope).to_arrow()
+            with warnings.catch_warnings():
+                if not len(remaining):
+                    # An empty seal still retires the last delete manifest.
+                    warnings.filterwarnings(
+                        "ignore", message="Delete operation did not match any records"
+                    )
+                t.overwrite(
+                    remaining,
+                    overwrite_filter=scope,
+                    snapshot_properties={"adlake.op": "erasure-seal"},
+                )
             t.refresh()
 
     expired = removed = 0

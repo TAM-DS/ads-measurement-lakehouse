@@ -4,7 +4,7 @@ Maintenance and the erasure proof list, read and delete real objects here, so th
 checks that nothing assumes a local disk.
 """
 
-import os
+import uuid
 
 import pytest
 
@@ -14,7 +14,7 @@ from adlake.generator import generate  # noqa: E402
 from adlake.load import load_batch  # noqa: E402
 from adlake.maintenance import cleanup, compact  # noqa: E402
 from adlake.privacy import erase_viewer, files_holding, manifests_holding  # noqa: E402
-from adlake.tables import catalog, ensure_tables, ledger, reset  # noqa: E402
+from adlake.tables import DemoError, demo_catalog, ensure_tables, ledger  # noqa: E402
 from tests.conftest import billing  # noqa: E402
 
 
@@ -38,7 +38,7 @@ def s3(monkeypatch):
         scheme="http",
         allow_bucket_creation=True,
     ).create_dir("lake")
-    yield f"s3://lake/{os.getpid()}"
+    yield f"s3://lake/{uuid.uuid4().hex}"
     server.stop()
 
 
@@ -51,12 +51,14 @@ def test_load_maintain_and_erase_on_object_storage(s3):
         batch_minutes=180,
         simulate_ctv_outage=True,
     )
-    reset(s3)
-    cat = catalog(s3)
+    _, cat = demo_catalog(s3)
     raw, fact = ensure_tables(cat)
     led = ledger(cat)
     for b in ds.batches:
         assert load_batch(raw, fact, led, b).status == "published"
+    with pytest.raises(DemoError, match="ADLAKE_NAMESPACE"):
+        demo_catalog(s3)
+    fact.refresh()
     assert billing(fact) == ds.true_impressions
 
     assert compact(raw, min_files_per_day=2).rows_identical

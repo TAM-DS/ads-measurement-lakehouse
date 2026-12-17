@@ -1,6 +1,6 @@
 
 1. Generate synthetic ad beacons
-  39,393 beacons from 6 campaigns over 2 days, arriving in 66 hourly micro-batches
+  39,393 beacons from 6 campaigns over 2 days, arriving in 66 micro-batches of 60 minutes
   CTV outage: 701 impressions held back up to 18 h, 1,969 beacons resent by client retries
   Ground truth: 7,212 billable impressions
 
@@ -25,7 +25,7 @@
     2026-11-03  aired  3,607   arrived  3,614   error +7
     2026-11-04  aired      0   arrived    124   error +124
   [PASS] Late beacons exist, and event-time billing still matches truth
-  [PASS] A one-day query reads only that day's files (hidden partition pruning): 4 of 8 data files
+  [PASS] A one-day query reads only that day's files (hidden partition pruning): 4 of 8 data files across 2 event day(s)
 
 6. Pacing signal
     2026-11-02  cmp_02    509 of  300  budget used up at 14:16, then 209 more served
@@ -38,10 +38,10 @@
   [PASS] Over-delivery equals impressions served after the budget-hit time
 
 7. Table maintenance on raw_beacons
-  Compaction: 83 files (avg 12 KiB) -> 3 files (avg 319 KiB)
+  Compaction: 83 files (avg 13 KiB) -> 3 files (avg 319 KiB)
   [PASS] Compaction kept every row identical
   [PASS] Compaction cut the file count
-  Expired 201 snapshots, removed 916 orphan files (12.1 MB)
+  Expired 201 snapshots, removed 916 orphan files (12.2 MB)
   [PASS] Billing still matches ground truth after maintenance
 
 8. Erase one viewer, and prove it
@@ -53,4 +53,4 @@
   [PASS] No manifest on disk, live or old, still names the viewer
   [PASS] No live file's column statistics still name the viewer
 
-0 failed checks. Finished in 61 s. Warehouse: /tmp/demo-wh
+0 failed checks. Finished in 51 s. Warehouse: warehouse

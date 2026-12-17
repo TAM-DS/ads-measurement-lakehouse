@@ -57,6 +57,9 @@ class CleanupResult:
 
 def file_stats(table: Table) -> FileStats:
     table.refresh()
+    snapshot = table.current_snapshot()
+    if snapshot is None or not snapshot.manifests(table.io):
+        return FileStats(0, 0)
     files = table.inspect.files()
     if files.num_rows == 0:
         return FileStats(0, 0)
@@ -85,6 +88,8 @@ def compact(table: Table, min_files_per_day: int = 4) -> CompactionResult:
     it and overwriting it in place. Content is fingerprinted before and after; if the
     fingerprints differ the table is rolled back to the pre-compaction snapshot."""
     before = file_stats(table)
+    if not before.data_files:
+        return CompactionResult(0, before, before, True)
     files = table.inspect.files()
     per_day = Counter(_as_date(p["event_day"]) for p in files.column("partition").to_pylist())
     crowded = {d for d, n in per_day.items() if n >= min_files_per_day}
@@ -131,8 +136,12 @@ def remove_orphan_files(table: Table, older_than_seconds: float = 3 * 24 * 3600)
     because it is the only writer."""
     table.refresh()
     store = table_store(table)
-    keep = {store.path(p) for p in table.inspect.all_files().column("file_path").to_pylist()}
-    keep |= {store.path(p) for p in table.inspect.all_manifests().column("path").to_pylist()}
+    # A snapshot after erasing the last viewer can have no manifests. PyIceberg
+    # 0.12 all_files() tries to concatenate an empty list in that case. Check ALL
+    # retained snapshots first so older, time-travel data always stays protected.
+    keep = {store.path(p) for p in table.inspect.all_manifests().column("path").to_pylist()}
+    if keep:
+        keep |= {store.path(p) for p in table.inspect.all_files().column("file_path").to_pylist()}
     keep |= {store.path(s.manifest_list) for s in table.snapshots()}
     cutoff = time.time() - older_than_seconds
     removed = removed_bytes = 0

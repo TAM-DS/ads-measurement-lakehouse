@@ -1,16 +1,50 @@
-# ads-measurement-lakehouse
+# Ads Measurement Lakehouse
 
-**Ad impression billing you can audit, from Kafka to Apache Iceberg on object storage, readable by Spark.** Late connected-TV beacons are billed to the day the ad aired. Bad batches never reach the billing table. A consumer crash changes nothing. Invoices close on the watermark and late data becomes adjustments. A viewer's erasure is proven on disk, and it doesn't change an invoice.
+[![CI](https://github.com/TAM-DS/ads-measurement-lakehouse/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/TAM-DS/ads-measurement-lakehouse/actions/workflows/ci.yml)
+
+**Would you approve an invoice if the total matched but 255 impressions landed on the wrong day?** This Python project reconciles connected-TV ad events by campaign and air date. It rejects bad writes, recovers from a consumer crash and preserves invoice totals through viewer erasure.
+
+**[Open the two-minute walkthrough on GitHub](docs/walkthrough.md)** · [Run the demos locally](#run-it-locally) · [Check the latest test runs](https://github.com/TAM-DS/ads-measurement-lakehouse/actions/workflows/ci.yml)
+
+The walkthrough uses saved results and requires no installation. The executable demos run in a terminal. All data is synthetic. The architecture is illustrative and independent of Netflix.
+
+## Run it locally
+
+Use Python 3.11 or 3.12 in a new, writable folder. These commands use Python 3.12 on macOS, Linux or Windows Subsystem for Linux. Substitute `python3.11` for `python3.12` if needed. Installing the package requires internet access. The local demos then run offline without Java, Docker, API keys or a cloud account.
 
 ```bash
-pip install git+https://github.com/TAM-DS/ads-measurement-lakehouse
-adlake demo          # Phase 1: the lakehouse, batch by batch
-adlake stream-demo   # Phase 2: streaming from a log, with a crash in the middle
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install "https://github.com/TAM-DS/ads-measurement-lakehouse/archive/refs/heads/main.zip"
+python -m adlake smoke
 ```
 
-It needs Python 3.11 or later. No Java, no cloud account and no API key: the stream demo uses an in-memory log unless you pass `--bootstrap` and `--registry`. Each demo takes about a minute and reports a pass or fail on every claim on this page. Full runs are in [`docs/demo-output.txt`](docs/demo-output.txt) and [`docs/stream-demo-output.txt`](docs/stream-demo-output.txt).
+The quick check loads a temporary Iceberg warehouse, rejects a corrupt batch, retries the load and checks erasure. Look for **216 billed, 216 true** and **0 failed checks**. The temporary warehouse is removed on exit.
 
-CI goes further than your laptop needs to. It runs the stream against a real Kafka broker and schema registry (Redpanda), runs both demos against an Iceberg REST catalog with the warehouse in S3-compatible object storage, and then runs Spark on the same tables ([`docs/spark-output.txt`](docs/spark-output.txt)).
+Run either full demo in the same terminal. Allow about a minute or more per demo, depending on the machine.
+
+```bash
+python -m adlake demo
+python -m adlake stream-demo
+```
+
+| Command | What to look for | Recorded output |
+| --- | --- | --- |
+| `demo` | 7,212 billed, 7,212 true. A bad batch never reaches billing. | [Batch output](docs/demo-output.txt) |
+| `stream-demo` | An intentional crash at batch 20, automatic recovery and 7,212 invoiced. | [Stream output](docs/stream-demo-output.txt) |
+
+Each successful run ends with `0 failed checks`. A failed check returns a nonzero exit code. The local stream uses an in-memory log. [GitHub Actions](.github/workflows/ci.yml) also runs Redpanda with a schema registry, an Iceberg REST catalog, S3-compatible storage and [Spark checks](docs/spark-output.txt).
+
+<details>
+<summary><strong>Setup help, custom runs and safe reruns</strong></summary>
+
+- If you already downloaded and extracted the project, open the folder containing `pyproject.toml`. Use `python -m pip install .` in place of the ZIP install.
+- If the shell cannot find `adlake`, use `python -m adlake`. If the module is missing, reactivate the environment with `source .venv/bin/activate` and repeat the install in that terminal.
+- Try `python -m adlake demo --days 1 --requests 30` or `python -m adlake stream-demo --days 1 --requests 30 --crash-at 1`. Small samples may have no post-close adjustments or budget hits. Each run still reconciles to its own source data.
+- The full demos use `./warehouse` and `./warehouse-stream`. A rerun creates a fresh subfolder and prints its path. `--warehouse` selects another location. Use a dedicated demo location because the pipeline exercises data erasure and snapshot expiration.
+- Leave `ADLAKE_REST_URI` unset for local runs. Remote demos require a fresh `ADLAKE_NAMESPACE` per run. Use a disposable test broker for Kafka. Each run creates a separate topic and schema subject and leaves them for inspection.
+
+</details>
 
 ## Phase 1: what one run shows
 
@@ -24,10 +58,10 @@ The generator simulates two days of ad traffic, 39,393 beacons from 6 campaigns 
 | Arrival order doesn't matter | Batches shuffled at random, billing identical | `test_billing_does_not_depend_on_arrival_order` |
 | An ingestion-time design would get billing wrong | 255 impressions (3.5%) on the wrong day, including 124 on a day nothing aired | Demo step 5 |
 | Queries read only the days they need | A one-day query opens 4 of 8 data files | Demo step 5 |
-| Small files are compacted without changing data | 83 files (avg 12 KiB) became 3 files (avg 319 KiB), rows fingerprinted identical | Demo step 7 |
+| Small files are compacted without changing data | 83 files (avg 13 KiB) became 3 files (avg 319 KiB), rows fingerprinted identical | Demo step 7 |
 | An erased viewer is gone from disk, metadata included | 92 rows, 9 data files and 4 manifests before; 0 after | Demo step 8 |
 
-19 checks in this demo. Across all three phases: 35 offline tests, 2 against real Kafka, both demos on local disk and on a REST catalog with S3, and 11 Spark checks. CI runs all of it on every push.
+19 checks in this demo. CI runs the offline suite, two Kafka integration tests, both demos on local disk and on a REST catalog with S3-compatible storage, and 11 Spark checks.
 
 ## The problem
 
@@ -155,7 +189,7 @@ The same two days of traffic, with the same outage, published to a three-partiti
 
 ### Design decisions
 
-**A contract, checked at both ends.** Beacons are Avro, registered in a schema registry with BACKWARD compatibility, in the Confluent wire format (magic byte, schema id, payload). A beacon that breaks the schema fails at the producer. A consumer refuses a message it can't attribute to a schema.
+**A contract, checked at both ends.** Beacons are Avro, registered in a schema registry with BACKWARD compatibility, in the Confluent wire format (magic byte, schema id, payload). A beacon that breaks the schema fails at the producer. The demo verifies that every generated message round-trips through the registered schema.
 
 **Every beacon of an ad on one partition.** Messages are keyed by ad request id, so a device's beacons for one ad stay in order on one partition.
 
@@ -208,7 +242,7 @@ All 11 Spark checks pass; the run takes about 40 seconds.
 
 **`rewrite_manifests` replaces the seal step.** On PyIceberg, erasure needed a "seal" (one more rewrite of the affected days) to get rid of manifest entries that still held the viewer's min and max values. On Spark, `rewrite_manifests` does the same job without rewriting any data.
 
-**Configuration, not code, picks the backend.** `ADLAKE_REST_URI`, `ADLAKE_S3_ENDPOINT` and the standard AWS variables switch every command to the REST catalog and object storage. `ADLAKE_NAMESPACE` keeps runs apart, and each demo drops and purges its own tables first, so it can rerun into the same bucket.
+**Configuration, not code, picks the backend.** `ADLAKE_REST_URI`, `ADLAKE_S3_ENDPOINT` and the standard AWS variables switch the full demos to the REST catalog and object storage. Each run reserves a fresh `ADLAKE_NAMESPACE` and refuses to reuse an existing one.
 
 ## Engineering trade-offs
 
@@ -249,7 +283,7 @@ All 11 Spark checks pass; the run takes about 40 seconds.
 
 ```bash
 pip install -e ".[dev]"
-pytest -q          # 35 offline tests, about 5 minutes; 2 more run against Kafka in CI
+python -m pytest -q  # the two broker tests run separately in CI
 ruff check . && ruff format --check .
 adlake demo --warehouse ./warehouse
 pip install -e ".[kafka]"   # the Kafka client, only needed for a real broker
@@ -258,6 +292,7 @@ adlake stream-demo --bootstrap localhost:19092 --registry http://localhost:18081
 # REST catalog and S3: see the object-storage job in .github/workflows/ci.yml
 export ADLAKE_REST_URI=http://localhost:8181 ADLAKE_S3_ENDPOINT=http://localhost:9000
 ADLAKE_NAMESPACE=batch adlake demo --warehouse s3://warehouse
+ADLAKE_NAMESPACE=stream adlake stream-demo --warehouse s3://warehouse
 python spark/must_haves.py --batch-namespace batch --stream-namespace stream
 ```
 
